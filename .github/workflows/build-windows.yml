@@ -108,11 +108,23 @@ jobs:
       - name: Build Tauri Windows installers (.exe / .msi)
         run: pnpm tauri build
 
+      - name: Package Windows portable zip
+        shell: pwsh
+        run: |
+          $ver = (Get-Content package.json | ConvertFrom-Json).version
+          $stage = "target/release/portable-stage"
+          New-Item -ItemType Directory -Force -Path "$stage/samples" | Out-Null
+          $exe = if (Test-Path "target/release/voice-input-app.exe") { "target/release/voice-input-app.exe" } else { "src-tauri/target/release/voice-input-app.exe" }
+          Copy-Item $exe "$stage/voice-input-app.exe"
+          Copy-Item "samples/demo_speech_16k_mono.wav" "$stage/samples/demo_speech_16k_mono.wav"
+          Compress-Archive -Path "$stage/*" -DestinationPath "target/release/Voice-Input-$ver-win64-portable.zip" -Force
+
       - name: Upload Windows installer artifacts
         uses: actions/upload-artifact@v4
         with:
           name: voice-input-windows-bundle
           path: |
+            target/release/Voice-Input-*-win64-portable.zip
             target/release/bundle/nsis/*.exe
             target/release/bundle/msi/*.msi
             src-tauri/target/release/bundle/nsis/*.exe
