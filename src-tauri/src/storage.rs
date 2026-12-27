@@ -41,6 +41,9 @@ pub fn load_config_from_path(path: &Path) -> AppConfig {
             }
         }
     }
+    if persisted.config.base_url.trim().is_empty() {
+        persisted.config.base_url = persisted.config.provider.default_base_url().to_string();
+    }
     persisted.config
 }
 
@@ -169,7 +172,7 @@ fn unprotect_secret(encoded: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use voice_input_core::config::BailianRegion;
+    use voice_input_core::config::{ApiProvider, DEFAULT_BAILIAN_BASE_URL, DEFAULT_OPENROUTER_BASE_URL};
 
     #[test]
     fn save_and_load_encrypts_api_key_without_plaintext_on_disk() {
@@ -178,8 +181,8 @@ mod tests {
 
         let secret = "sk-dpapi-roundtrip-secret-key-2026";
         let original = AppConfig {
-            region: BailianRegion::Beijing,
-            workspace_id: "llm-win-ci-test".into(),
+            provider: ApiProvider::OpenRouter,
+            base_url: DEFAULT_OPENROUTER_BASE_URL.into(),
             api_key: secret.into(),
             service_enabled: true,
             ..Default::default()
@@ -208,7 +211,8 @@ mod tests {
 
         let loaded = load_config_from_path(&cfg_path);
         assert_eq!(loaded.api_key, secret);
-        assert_eq!(loaded.workspace_id, "llm-win-ci-test");
+        assert_eq!(loaded.provider, ApiProvider::OpenRouter);
+        assert_eq!(loaded.base_url, DEFAULT_OPENROUTER_BASE_URL);
         assert!(loaded.service_enabled);
     }
 
@@ -218,12 +222,29 @@ mod tests {
         let cfg_path = dir.path().join("broken.json");
         fs::write(
             &cfg_path,
-            r#"{"workspace_id":"llm-1","api_key":"","api_key_dpapi":"!!!not-valid-dpapi!!!"}"#,
+            r#"{"provider":"bailian","base_url":"https://dashscope.aliyuncs.com/compatible-mode/v1","api_key":"","api_key_dpapi":"!!!not-valid-dpapi!!!"}"#,
         )
         .unwrap();
 
         let loaded = load_config_from_path(&cfg_path);
-        assert_eq!(loaded.workspace_id, "llm-1");
+        assert_eq!(loaded.provider, ApiProvider::Bailian);
+        assert_eq!(loaded.base_url, DEFAULT_BAILIAN_BASE_URL);
         assert!(loaded.api_key.is_empty());
+    }
+
+    #[test]
+    fn legacy_workspace_id_config_migrates_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("legacy.json");
+        fs::write(
+            &cfg_path,
+            r#"{"region":"beijing","workspace_id":"llm-legacy","api_key":"","service_enabled":true}"#,
+        )
+        .unwrap();
+
+        let loaded = load_config_from_path(&cfg_path);
+        assert_eq!(loaded.provider, ApiProvider::Bailian);
+        assert_eq!(loaded.base_url, DEFAULT_BAILIAN_BASE_URL);
+        assert!(loaded.service_enabled);
     }
 }

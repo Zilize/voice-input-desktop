@@ -1,18 +1,51 @@
+use reqwest::Url;
 use serde::{Deserialize, Serialize};
+
+pub const DEFAULT_BAILIAN_BASE_URL: &str = "https://dashscope.aliyuncs.com/compatible-mode/v1";
+pub const BAILIAN_SINGAPORE_BASE_URL: &str =
+    "https://dashscope-intl.aliyuncs.com/compatible-mode/v1";
+pub const DEFAULT_OPENROUTER_BASE_URL: &str = "https://openrouter.ai/api/v1";
+
+pub const DEFAULT_BAILIAN_ASR_MODEL: &str = "qwen-audio-3.1-asr-flash-message";
+pub const DEFAULT_BAILIAN_POLISH_MODEL: &str = "qwen-turbo";
+
+pub const DEFAULT_OPENROUTER_ASR_MODEL: &str = "openai/gpt-4o-mini-transcribe";
+pub const DEFAULT_OPENROUTER_POLISH_MODEL: &str = "openai/gpt-4o-mini";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
-pub enum BailianRegion {
+pub enum ApiProvider {
     #[default]
-    Beijing,
-    Singapore,
+    Bailian,
+    OpenRouter,
 }
 
-impl BailianRegion {
-    pub fn host_suffix(self) -> &'static str {
+impl ApiProvider {
+    pub fn default_base_url(self) -> &'static str {
         match self {
-            Self::Beijing => "cn-beijing.maas.aliyuncs.com",
-            Self::Singapore => "ap-southeast-1.maas.aliyuncs.com",
+            Self::Bailian => DEFAULT_BAILIAN_BASE_URL,
+            Self::OpenRouter => DEFAULT_OPENROUTER_BASE_URL,
+        }
+    }
+
+    pub fn default_asr_model(self) -> &'static str {
+        match self {
+            Self::Bailian => DEFAULT_BAILIAN_ASR_MODEL,
+            Self::OpenRouter => DEFAULT_OPENROUTER_ASR_MODEL,
+        }
+    }
+
+    pub fn default_polish_model(self) -> &'static str {
+        match self {
+            Self::Bailian => DEFAULT_BAILIAN_POLISH_MODEL,
+            Self::OpenRouter => DEFAULT_OPENROUTER_POLISH_MODEL,
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Bailian => "阿里云百炼",
+            Self::OpenRouter => "OpenRouter",
         }
     }
 }
@@ -59,15 +92,13 @@ impl HotkeyPreset {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppConfig {
     #[serde(default)]
-    pub region: BailianRegion,
-    #[serde(default)]
-    pub workspace_id: String,
+    pub provider: ApiProvider,
+    #[serde(default = "default_base_url")]
+    pub base_url: String,
     #[serde(default)]
     pub api_key: String,
     #[serde(default)]
     pub custom_ws_url: Option<String>,
-    #[serde(default)]
-    pub custom_llm_base_url: Option<String>,
     #[serde(default = "default_asr_model")]
     pub asr_model: String,
     #[serde(default = "default_polish_model")]
@@ -82,12 +113,16 @@ pub struct AppConfig {
     pub service_enabled: bool,
 }
 
+fn default_base_url() -> String {
+    DEFAULT_BAILIAN_BASE_URL.to_string()
+}
+
 fn default_asr_model() -> String {
-    "qwen-audio-3.1-asr-flash-message".to_string()
+    DEFAULT_BAILIAN_ASR_MODEL.to_string()
 }
 
 fn default_polish_model() -> String {
-    "qwen-turbo".to_string()
+    DEFAULT_BAILIAN_POLISH_MODEL.to_string()
 }
 
 fn default_silence_timeout_secs() -> u64 {
@@ -97,11 +132,10 @@ fn default_silence_timeout_secs() -> u64 {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
-            region: BailianRegion::Beijing,
-            workspace_id: String::new(),
+            provider: ApiProvider::Bailian,
+            base_url: default_base_url(),
             api_key: String::new(),
             custom_ws_url: None,
-            custom_llm_base_url: None,
             asr_model: default_asr_model(),
             polish_model: default_polish_model(),
             hotkey: HotkeyPreset::AltSpace,
@@ -112,64 +146,121 @@ impl Default for AppConfig {
     }
 }
 
+fn parse_http_url(raw: &str) -> Option<Url> {
+    let parsed = Url::parse(raw.trim()).ok()?;
+    match parsed.scheme() {
+        "http" | "https" if parsed.host_str().is_some() => Some(parsed),
+        _ => None,
+    }
+}
+
+fn parse_ws_url(raw: &str) -> Option<Url> {
+    let parsed = Url::parse(raw.trim()).ok()?;
+    match parsed.scheme() {
+        "ws" | "wss" if parsed.host_str().is_some() => Some(parsed),
+        _ => None,
+    }
+}
+
+fn has_non_empty_path(url: &Url) -> bool {
+    let p = url.path().trim_matches('/');
+    !p.is_empty()
+}
+
 impl AppConfig {
+    pub fn effective_base_url(&self) -> String {
+        let trimmed = self.base_url.trim();
+        if trimmed.is_empty() {
+            self.provider.default_base_url().to_string()
+        } else {
+            trimmed.to_string()
+        }
+    }
+
     pub fn is_configured(&self) -> bool {
-        let has_key = !self.api_key.trim().is_empty();
-        let has_endpoint = !self.workspace_id.trim().is_empty()
-            || (self
-                .custom_ws_url
-                .as_deref()
-                .map(|s| !s.trim().is_empty())
-                .unwrap_or(false)
-                && self
-                    .custom_llm_base_url
-                    .as_deref()
-                    .map(|s| !s.trim().is_empty())
-                    .unwrap_or(false));
-        has_key && has_endpoint
+        if self.api_key.trim().is_empty() {
+            return false;
+        }
+        let has_asr = match self.provider {
+            ApiProvider::Bailian => self.bailian_ws_url().is_some(),
+            ApiProvider::OpenRouter => self.openrouter_transcriptions_url().is_some(),
+        };
+        has_asr && self.chat_completions_url().is_some()
     }
 
     pub fn can_activate(&self) -> bool {
         self.is_configured() && self.service_enabled
     }
 
-    pub fn ws_url(&self) -> Option<String> {
-        if let Some(url) = self.custom_ws_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            return Some(url.to_string());
-        }
-        let ws_id = self.workspace_id.trim();
-        if ws_id.is_empty() {
-            return None;
-        }
-        Some(format!(
-            "wss://{}.{}/api-ws/v1/inference",
-            ws_id,
-            self.region.host_suffix()
-        ))
-    }
-
-    pub fn llm_chat_completions_url(&self) -> Option<String> {
-        if let Some(base) = self
-            .custom_llm_base_url
+    /// Derives the DashScope realtime WebSocket endpoint from `custom_ws_url` or `base_url`.
+    /// Official DashScope convention: `wss://{base_url.host}/api-ws/v1/inference`.
+    pub fn bailian_ws_url(&self) -> Option<String> {
+        if let Some(custom) = self
+            .custom_ws_url
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            let trimmed = base.trim_end_matches('/');
-            if trimmed.ends_with("/chat/completions") {
-                return Some(trimmed.to_string());
+            return parse_ws_url(custom).map(|u| u.to_string());
+        }
+
+        let base_raw = self.effective_base_url();
+        let parsed = Url::parse(base_raw.trim()).ok()?;
+        let host = parsed.host_str()?;
+        let ws_scheme = match parsed.scheme() {
+            "https" | "wss" => "wss",
+            "http" | "ws" => "ws",
+            _ => return None,
+        };
+        let authority = match parsed.port() {
+            Some(port) => format!("{host}:{port}"),
+            None => host.to_string(),
+        };
+        Some(format!("{ws_scheme}://{authority}/api-ws/v1/inference"))
+    }
+
+    /// Derives the OpenRouter (or OpenAI-compatible) STT endpoint: `POST {base_url}/audio/transcriptions`.
+    pub fn openrouter_transcriptions_url(&self) -> Option<String> {
+        let base_raw = self.effective_base_url();
+        let parsed = parse_http_url(&base_raw)?;
+        let trimmed = base_raw.trim().trim_end_matches('/');
+
+        if trimmed.ends_with("/audio/transcriptions") {
+            return Some(trimmed.to_string());
+        }
+        if !has_non_empty_path(&parsed) {
+            return Some(format!("{trimmed}/api/v1/audio/transcriptions"));
+        }
+        Some(format!("{trimmed}/audio/transcriptions"))
+    }
+
+    /// Derives the OpenAI-compatible chat completions endpoint for polishing.
+    pub fn chat_completions_url(&self) -> Option<String> {
+        let base_raw = self.effective_base_url();
+        let parsed = parse_http_url(&base_raw)?;
+        let trimmed = base_raw.trim().trim_end_matches('/');
+
+        if trimmed.ends_with("/chat/completions") {
+            return Some(trimmed.to_string());
+        }
+
+        match self.provider {
+            ApiProvider::Bailian => {
+                if !has_non_empty_path(&parsed) {
+                    return Some(format!("{trimmed}/compatible-mode/v1/chat/completions"));
+                }
+                if let Some(root) = trimmed.strip_suffix("/api/v1") {
+                    return Some(format!("{root}/compatible-mode/v1/chat/completions"));
+                }
+                Some(format!("{trimmed}/chat/completions"))
             }
-            return Some(format!("{}/chat/completions", trimmed));
+            ApiProvider::OpenRouter => {
+                if !has_non_empty_path(&parsed) {
+                    return Some(format!("{trimmed}/api/v1/chat/completions"));
+                }
+                Some(format!("{trimmed}/chat/completions"))
+            }
         }
-        let ws_id = self.workspace_id.trim();
-        if ws_id.is_empty() {
-            return None;
-        }
-        Some(format!(
-            "https://{}.{}/compatible-mode/v1/chat/completions",
-            ws_id,
-            self.region.host_suffix()
-        ))
     }
 
     pub fn masked_api_key(&self) -> String {
@@ -196,10 +287,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn builds_official_bailian_urls() {
+    fn builds_default_bailian_urls_from_base_url_without_workspace_id() {
         let cfg = AppConfig {
-            region: BailianRegion::Beijing,
-            workspace_id: "llm-abc123".into(),
+            provider: ApiProvider::Bailian,
+            base_url: DEFAULT_BAILIAN_BASE_URL.into(),
             api_key: "sk-1234567890abcdef".into(),
             service_enabled: true,
             ..Default::default()
@@ -207,50 +298,134 @@ mod tests {
         assert!(cfg.is_configured());
         assert!(cfg.can_activate());
         assert_eq!(
-            cfg.ws_url().as_deref(),
-            Some("wss://llm-abc123.cn-beijing.maas.aliyuncs.com/api-ws/v1/inference")
+            cfg.bailian_ws_url().as_deref(),
+            Some("wss://dashscope.aliyuncs.com/api-ws/v1/inference")
         );
         assert_eq!(
-            cfg.llm_chat_completions_url().as_deref(),
-            Some("https://llm-abc123.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/chat/completions")
+            cfg.chat_completions_url().as_deref(),
+            Some("https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions")
         );
         assert_eq!(cfg.masked_api_key(), "sk-1••••cdef");
     }
 
     #[test]
-    fn unconfigured_cannot_activate() {
-        let cfg = AppConfig {
-            service_enabled: true,
+    fn supports_bailian_dedicated_domain_singapore_and_native_api_v1_base_url() {
+        let dedicated = AppConfig {
+            provider: ApiProvider::Bailian,
+            base_url: "https://llm-abc123.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/".into(),
+            api_key: "sk-test-key-001".into(),
             ..Default::default()
         };
-        assert!(!cfg.is_configured());
-        assert!(!cfg.can_activate());
-    }
+        assert_eq!(
+            dedicated.bailian_ws_url().as_deref(),
+            Some("wss://llm-abc123.cn-beijing.maas.aliyuncs.com/api-ws/v1/inference")
+        );
+        assert_eq!(
+            dedicated.chat_completions_url().as_deref(),
+            Some("https://llm-abc123.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/chat/completions")
+        );
 
-    #[test]
-    fn builds_singapore_and_custom_override_urls() {
-        let sg = AppConfig {
-            region: BailianRegion::Singapore,
-            workspace_id: "llm-sg999".into(),
+        let native_base = AppConfig {
+            provider: ApiProvider::Bailian,
+            base_url: "https://dashscope-intl.aliyuncs.com/api/v1".into(),
             api_key: "sk-short".into(),
             ..Default::default()
         };
         assert_eq!(
-            sg.ws_url().as_deref(),
-            Some("wss://llm-sg999.ap-southeast-1.maas.aliyuncs.com/api-ws/v1/inference")
+            native_base.bailian_ws_url().as_deref(),
+            Some("wss://dashscope-intl.aliyuncs.com/api-ws/v1/inference")
         );
-        assert_eq!(sg.masked_api_key(), "********");
+        assert_eq!(
+            native_base.chat_completions_url().as_deref(),
+            Some("https://dashscope-intl.aliyuncs.com/compatible-mode/v1/chat/completions")
+        );
+        assert_eq!(native_base.masked_api_key(), "********");
 
+        let bare_host = AppConfig {
+            provider: ApiProvider::Bailian,
+            base_url: "https://dashscope.aliyuncs.com".into(),
+            api_key: "sk-bare-host-key".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            bare_host.chat_completions_url().as_deref(),
+            Some("https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions")
+        );
+    }
+
+    #[test]
+    fn builds_openrouter_stt_and_chat_urls() {
+        let cfg = AppConfig {
+            provider: ApiProvider::OpenRouter,
+            base_url: DEFAULT_OPENROUTER_BASE_URL.into(),
+            api_key: "sk-or-v1-1234567890abcd".into(),
+            asr_model: DEFAULT_OPENROUTER_ASR_MODEL.into(),
+            polish_model: DEFAULT_OPENROUTER_POLISH_MODEL.into(),
+            service_enabled: true,
+            ..Default::default()
+        };
+        assert!(cfg.is_configured());
+        assert_eq!(
+            cfg.openrouter_transcriptions_url().as_deref(),
+            Some("https://openrouter.ai/api/v1/audio/transcriptions")
+        );
+        assert_eq!(
+            cfg.chat_completions_url().as_deref(),
+            Some("https://openrouter.ai/api/v1/chat/completions")
+        );
+
+        let bare = AppConfig {
+            provider: ApiProvider::OpenRouter,
+            base_url: "https://openrouter.ai".into(),
+            api_key: "sk-or-v1-test".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            bare.openrouter_transcriptions_url().as_deref(),
+            Some("https://openrouter.ai/api/v1/audio/transcriptions")
+        );
+        assert_eq!(
+            bare.chat_completions_url().as_deref(),
+            Some("https://openrouter.ai/api/v1/chat/completions")
+        );
+    }
+
+    #[test]
+    fn unconfigured_or_invalid_url_cannot_activate() {
+        let no_key = AppConfig {
+            service_enabled: true,
+            ..Default::default()
+        };
+        assert!(!no_key.is_configured());
+        assert!(!no_key.can_activate());
+
+        let bad_url = AppConfig {
+            provider: ApiProvider::OpenRouter,
+            base_url: "not-a-valid-url".into(),
+            api_key: "sk-or-v1-12345678".into(),
+            service_enabled: true,
+            ..Default::default()
+        };
+        assert!(!bad_url.is_configured());
+        assert!(!bad_url.can_activate());
+    }
+
+    #[test]
+    fn supports_local_http_and_custom_ws_override() {
         let custom = AppConfig {
+            provider: ApiProvider::Bailian,
+            base_url: "http://127.0.0.1:9000/v1/".into(),
             api_key: "sk-1234567890".into(),
-            custom_ws_url: Some("ws://127.0.0.1:9000/ws".into()),
-            custom_llm_base_url: Some("http://127.0.0.1:9000/v1/".into()),
+            custom_ws_url: Some("ws://127.0.0.1:9001/ws".into()),
             ..Default::default()
         };
         assert!(custom.is_configured());
-        assert_eq!(custom.ws_url().as_deref(), Some("ws://127.0.0.1:9000/ws"));
         assert_eq!(
-            custom.llm_chat_completions_url().as_deref(),
+            custom.bailian_ws_url().as_deref(),
+            Some("ws://127.0.0.1:9001/ws")
+        );
+        assert_eq!(
+            custom.chat_completions_url().as_deref(),
             Some("http://127.0.0.1:9000/v1/chat/completions")
         );
     }

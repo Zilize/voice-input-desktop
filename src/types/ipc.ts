@@ -1,4 +1,4 @@
-export type BailianRegion = "beijing" | "singapore";
+export type ApiProvider = "bailian" | "open_router";
 
 export type HotkeyPreset =
   | "alt_space"
@@ -20,12 +20,11 @@ export type SessionState =
   | "feedback";
 
 export interface PublicConfigView {
-  region: BailianRegion;
-  workspace_id: string;
+  provider: ApiProvider;
+  base_url: string;
   api_key_masked: string;
   has_api_key: boolean;
   custom_ws_url: string | null;
-  custom_llm_base_url: string | null;
   asr_model: string;
   polish_model: string;
   hotkey: HotkeyPreset;
@@ -37,11 +36,10 @@ export interface PublicConfigView {
 }
 
 export interface SaveConfigPayload {
-  region: BailianRegion;
-  workspace_id: string;
+  provider: ApiProvider;
+  base_url: string;
   api_key: string;
   custom_ws_url: string | null;
-  custom_llm_base_url: string | null;
   asr_model: string;
   polish_model: string;
   hotkey: HotkeyPreset;

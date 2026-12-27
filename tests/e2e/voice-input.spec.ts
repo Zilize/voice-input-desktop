@@ -8,51 +8,95 @@ test.beforeAll(() => {
   fs.mkdirSync(SCREENSHOT_DIR, { recursive: true });
 });
 
-test("SettingsPage enforces credential gatekeeper, saves config, and toggles service", async ({
+test("SettingsPage renders frameless custom window, hover tooltips, Bailian Base URL, and OpenRouter compatibility", async ({
   page,
 }) => {
+  await page.setViewportSize({ width: 540, height: 640 });
   await page.goto("/#/settings");
 
-  // 1. Unconfigured gatekeeper banner & locked buttons
-  await expect(page.getByText("请先配置阿里云百炼凭证后再启用。")).toBeVisible();
+  // 1. Custom frameless window + titlebar controls + quiet layout (no Workspace ID, no noisy inline guide)
+  await expect(page.getByTestId("settings-window")).toBeVisible();
+  await expect(page.getByTestId("custom-titlebar")).toBeVisible();
+  await expect(page.getByRole("button", { name: "最小化" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "关闭窗口" })).toBeVisible();
+  await expect(page.getByText("Workspace ID")).toHaveCount(0);
+
   const statusToggle = page.getByRole("button", { name: "未配置" });
   await expect(statusToggle).toBeDisabled();
   await expect(page.getByRole("button", { name: "测试连接" })).toBeDisabled();
   await expect(page.getByRole("button", { name: "保存并启用" })).toBeDisabled();
-  await expect(page.getByText("使用说明")).toBeVisible();
 
-  await page.screenshot({ path: path.join(SCREENSHOT_DIR, "01-settings-unconfigured.png") });
+  await page.screenshot({
+    path: path.join(SCREENSHOT_DIR, "01-settings-frameless-clean.png"),
+  });
 
-  // 2. Fill credentials, toggle key visibility, switch to simulator audio, open advanced settings
-  await page.getByPlaceholder(/llm-xxxxxxxx/).fill("llm-ci-workspace-01");
-  const keyInput = page.getByPlaceholder(/sk-xxxxxxxx/);
-  await keyInput.fill("sk-ci-test-1234567890abcd");
+  // 2. Hover tooltip reveals usage guide on demand without cluttering the page
+  const helpButton = page.getByRole("button", { name: "使用说明" });
+  await helpButton.hover();
+  await expect(page.getByRole("tooltip")).toBeVisible();
+  await expect(page.getByRole("tooltip")).toContainText("快捷使用");
+  await expect(page.getByRole("tooltip")).toContainText("Enter");
+  await page.screenshot({
+    path: path.join(SCREENSHOT_DIR, "02-settings-hover-tooltip.png"),
+  });
+  await page.mouse.move(10, 10);
+  await expect(page.getByRole("tooltip")).toHaveCount(0);
+
+  // 3. Bailian Base URL quick-switch + API Key (no Workspace ID required)
+  const baseUrlInput = page.getByLabel("Base URL", { exact: true });
+  await expect(baseUrlInput).toHaveValue(
+    "https://dashscope.aliyuncs.com/compatible-mode/v1",
+  );
+  await page.getByRole("button", { name: "新加坡" }).click();
+  await expect(baseUrlInput).toHaveValue(
+    "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+  );
+
+  const keyInput = page.getByLabel("API Key", { exact: true });
+  await keyInput.fill("sk-bailian-test-1234567890abcd");
   await expect(keyInput).toHaveAttribute("type", "password");
   await page.getByRole("button", { name: "切换密钥可见性" }).click();
   await expect(keyInput).toHaveAttribute("type", "text");
 
   await page.getByRole("button", { name: "模拟音频" }).click();
-  await expect(page.getByPlaceholder("samples/demo_speech_16k_mono.wav")).toBeVisible();
+  await expect(page.getByLabel("模拟音频路径")).toBeVisible();
 
-  await page.getByRole("button", { name: "高级模型与保护参数" }).click();
-  await expect(page.getByText("流式识别模型（ASR）")).toBeVisible();
-
-  // 3. Test connection & Save+Enable
   await page.getByRole("button", { name: "测试连接" }).click();
-  await expect(page.getByText(/校验通过/)).toBeVisible();
+  await expect(page.getByText(/阿里云百炼 识别与润色参数校验通过/)).toBeVisible();
 
   await page.getByRole("button", { name: "保存并启用" }).click();
-  await expect(page.getByText("已就绪 · 关闭本窗口后将静默驻留右下角托盘")).toBeVisible();
-  await expect(page.getByRole("button", { name: "后台已启用" })).toBeEnabled();
-  await expect(page.getByText(/sk-c••••abcd/)).toBeVisible();
+  await expect(page.getByRole("button", { name: "运行中" })).toBeEnabled();
+  await expect(page.getByText("sk-b••••abcd")).toBeVisible();
 
-  await page.screenshot({ path: path.join(SCREENSHOT_DIR, "02-settings-configured.png") });
-
-  // 4. Pause & resume service via top-right toggle
-  await page.getByRole("button", { name: "后台已启用" }).click();
+  // Pause & resume service via titlebar status pill
+  await page.getByRole("button", { name: "运行中" }).click();
   await expect(page.getByRole("button", { name: "已暂停" })).toBeVisible();
   await page.getByRole("button", { name: "已暂停" }).click();
-  await expect(page.getByRole("button", { name: "后台已启用" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "运行中" })).toBeVisible();
+
+  // 4. Switch to OpenRouter provider -> auto-fills OpenRouter Base URL & models, requires OpenRouter key
+  await page.getByRole("button", { name: "OpenRouter" }).click();
+  await expect(baseUrlInput).toHaveValue("https://openrouter.ai/api/v1");
+  await expect(page.getByRole("button", { name: "测试连接" })).toBeDisabled();
+
+  await page.getByRole("button", { name: "高级设置" }).click();
+  await expect(page.getByLabel("识别模型", { exact: true })).toHaveValue(
+    "openai/gpt-4o-mini-transcribe",
+  );
+  await expect(page.getByLabel("润色模型", { exact: true })).toHaveValue(
+    "openai/gpt-4o-mini",
+  );
+
+  await keyInput.fill("sk-or-v1-test-99998888wxyz");
+  await page.getByRole("button", { name: "测试连接" }).click();
+  await expect(page.getByText(/OpenRouter 识别与润色参数校验通过/)).toBeVisible();
+
+  await page.getByRole("button", { name: "保存并启用" }).click();
+  await expect(page.getByText("sk-o••••wxyz")).toBeVisible();
+
+  await page.screenshot({
+    path: path.join(SCREENSHOT_DIR, "03-settings-openrouter-configured.png"),
+  });
 });
 
 test("OrbPage renders audio-reactive concentric ripples and fires fade-out-done callback once", async ({
@@ -74,7 +118,8 @@ test("OrbPage renders audio-reactive concentric ripples and fires fade-out-done 
         for (const fn of this.levelListeners) fn(level);
       },
     };
-    (window as unknown as Record<string, unknown>).__VOICE_INPUT_TEST_BRIDGE__ = bridge;
+    (window as unknown as Record<string, unknown>).__VOICE_INPUT_TEST_BRIDGE__ =
+      bridge;
   });
 
   await page.goto("/#/orb");
@@ -82,10 +127,12 @@ test("OrbPage renders audio-reactive concentric ripples and fires fade-out-done 
   const orbRoot = page.getByTestId("orb-root");
   await expect(orbRoot).toHaveAttribute("data-visible", "false");
 
-  // Wait briefly for React effect to register listeners on bridge
   await page.waitForFunction(() => {
-    const b = (window as unknown as { __VOICE_INPUT_TEST_BRIDGE__: { stateListeners: unknown[] } })
-      .__VOICE_INPUT_TEST_BRIDGE__;
+    const b = (
+      window as unknown as {
+        __VOICE_INPUT_TEST_BRIDGE__: { stateListeners: unknown[] };
+      }
+    ).__VOICE_INPUT_TEST_BRIDGE__;
     return b.stateListeners.length > 0;
   });
 
@@ -105,7 +152,9 @@ test("OrbPage renders audio-reactive concentric ripples and fires fade-out-done 
 
   await expect(orbRoot).toHaveAttribute("data-visible", "true");
   await page.waitForTimeout(260);
-  const shownOpacity = await orbRoot.evaluate((el) => Number(getComputedStyle(el).opacity));
+  const shownOpacity = await orbRoot.evaluate((el) =>
+    Number(getComputedStyle(el).opacity),
+  );
   expect(shownOpacity).toBeGreaterThan(0.95);
 
   // 2. Drive high-amplitude audio frames and verify concentric ripple pixels appear outside core circle
@@ -122,7 +171,9 @@ test("OrbPage renders audio-reactive concentric ripples and fires fade-out-done 
   }
 
   const outerRipplePixels = await page.evaluate(() => {
-    const canvas = document.querySelector<HTMLCanvasElement>('[data-testid="orb-canvas"]');
+    const canvas = document.querySelector<HTMLCanvasElement>(
+      '[data-testid="orb-canvas"]',
+    );
     if (!canvas) return 0;
     const ctx = canvas.getContext("2d");
     if (!ctx) return 0;
@@ -130,7 +181,7 @@ test("OrbPage renders audio-reactive concentric ripples and fires fade-out-done 
     const cx = width / 2;
     const cy = height / 2;
     const dpr = width / 160;
-    const innerR = 31 * dpr; // strictly outside 28px core circle
+    const innerR = 31 * dpr;
     const outerR = 78 * dpr;
     const data = ctx.getImageData(0, 0, width, height).data;
     let lit = 0;
@@ -146,7 +197,9 @@ test("OrbPage renders audio-reactive concentric ripples and fires fade-out-done 
     return lit;
   });
   expect(outerRipplePixels).toBeGreaterThan(80);
-  await page.screenshot({ path: path.join(SCREENSHOT_DIR, "03-orb-listening-ripples.png") });
+  await page.screenshot({
+    path: path.join(SCREENSHOT_DIR, "04-orb-listening-ripples.png"),
+  });
 
   // 3. Polishing state shows rotating SVG arc
   await page.evaluate(() => {
@@ -158,7 +211,6 @@ test("OrbPage renders audio-reactive concentric ripples and fires fade-out-done 
   });
   await expect(orbRoot).toHaveAttribute("data-mode", "polishing");
   await expect(page.locator(".orb-spinner")).toBeVisible();
-  await page.screenshot({ path: path.join(SCREENSHOT_DIR, "04-orb-polishing.png") });
 
   // 4. Fallback toast renders cleanly
   await page.evaluate(() => {
@@ -172,7 +224,6 @@ test("OrbPage renders audio-reactive concentric ripples and fires fade-out-done 
     });
   });
   await expect(page.getByText("已复制到剪贴板")).toBeVisible();
-  await page.screenshot({ path: path.join(SCREENSHOT_DIR, "05-orb-fallback-toast.png") });
 
   // 5. Hide triggers smooth fade-out and notifies Rust backend exactly once
   await page.evaluate(() => {

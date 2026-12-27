@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use base64::Engine;
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::json;
@@ -14,17 +15,22 @@ use uuid::Uuid;
 
 use crate::audio::TARGET_SAMPLE_RATE;
 
+/// Upper bound for buffered PCM audio in batch STT sessions (~10 min @ 16kHz 16-bit mono).
+const MAX_BUFFERED_PCM_BYTES: usize = 20 * 1024 * 1024;
+const OPENROUTER_REFERER: &str = "https://github.com/Zilize/voice-input-desktop";
+const OPENROUTER_APP_TITLE: &str = "Voice Input";
+
 #[derive(Debug, Error)]
 pub enum AsrError {
-    #[error("百炼流式接口地址无效: {0}")]
+    #[error("识别接口地址无效: {0}")]
     InvalidEndpoint(String),
-    #[error("WebSocket 连接失败: {0}")]
+    #[error("识别服务连接失败: {0}")]
     Connect(String),
     #[error("鉴权或协议错误: {0}")]
     Protocol(String),
     #[error("服务端识别失败 ({code}): {message}")]
     TaskFailed { code: String, message: String },
-    #[error("等待百炼流式响应超时")]
+    #[error("等待识别服务响应超时")]
     Timeout,
     #[error("连接已关闭")]
     Closed,
@@ -42,6 +48,36 @@ pub trait AsrProvider: Send + Sync {
     async fn open_session(&self) -> Result<Box<dyn AsrSession>, AsrError>;
     async fn test_connection(&self) -> Result<(), AsrError>;
 }
+
+/// Wraps raw signed 16-bit little-endian PCM bytes into a standard 44-byte RIFF/WAVE container.
+pub fn encode_pcm16_to_wav(pcm_bytes: &[u8], sample_rate: u32, channels: u16) -> Vec<u8> {
+    let bits_per_sample: u16 = 16;
+    let byte_rate = sample_rate * u32::from(channels) * u32::from(bits_per_sample) / 8;
+    let block_align = channels * (bits_per_sample / 8);
+    let data_len = pcm_bytes.len().min(u32::MAX as usize - 36) as u32;
+    let riff_size = 36u32.saturating_add(data_len);
+
+    let mut out = Vec::with_capacity(44 + data_len as usize);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&riff_size.to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16u32.to_le_bytes()); // PCM fmt chunk size
+    out.extend_from_slice(&1u16.to_le_bytes()); // PCM audio format
+    out.extend_from_slice(&channels.to_le_bytes());
+    out.extend_from_slice(&sample_rate.to_le_bytes());
+    out.extend_from_slice(&byte_rate.to_le_bytes());
+    out.extend_from_slice(&block_align.to_le_bytes());
+    out.extend_from_slice(&bits_per_sample.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_len.to_le_bytes());
+    out.extend_from_slice(&pcm_bytes[..data_len as usize]);
+    out
+}
+
+// ============================================================================
+// Alibaba Cloud Bailian (DashScope) Realtime WebSocket ASR
+// ============================================================================
 
 #[derive(Debug, Clone)]
 pub struct BailianAsrConfig {
@@ -351,9 +387,171 @@ impl AsrProvider for BailianRealtimeAsr {
     }
 }
 
+// ============================================================================
+// OpenRouter Unified Speech-to-Text API (POST /api/v1/audio/transcriptions)
+// ============================================================================
+
+#[derive(Debug, Clone)]
+pub struct OpenRouterAsrConfig {
+    pub endpoint_url: String,
+    pub api_key: String,
+    pub model: String,
+    pub timeout: Duration,
+}
+
+impl OpenRouterAsrConfig {
+    pub fn new(endpoint_url: String, api_key: String, model: String) -> Self {
+        Self {
+            endpoint_url,
+            api_key,
+            model,
+            timeout: Duration::from_secs(30),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct OpenRouterSttAsr {
+    cfg: OpenRouterAsrConfig,
+    client: reqwest::Client,
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenRouterSttResponse {
+    #[serde(default)]
+    text: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenRouterErrorEnvelope {
+    #[serde(default)]
+    error: Option<OpenRouterErrorDetail>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenRouterErrorDetail {
+    #[serde(default)]
+    message: Option<String>,
+}
+
+impl OpenRouterSttAsr {
+    pub fn new(cfg: OpenRouterAsrConfig) -> Result<Self, AsrError> {
+        crate::init_tls_provider();
+        let client = reqwest::Client::builder()
+            .timeout(cfg.timeout)
+            .build()
+            .map_err(|e| AsrError::Connect(e.to_string()))?;
+        Ok(Self { cfg, client })
+    }
+
+    async fn transcribe_pcm(&self, pcm_16k_mono: &[u8]) -> Result<String, AsrError> {
+        let wav_bytes = encode_pcm16_to_wav(pcm_16k_mono, TARGET_SAMPLE_RATE, 1);
+        let b64_audio = base64::engine::general_purpose::STANDARD.encode(wav_bytes);
+
+        let payload = json!({
+            "model": self.cfg.model,
+            "input_audio": {
+                "data": b64_audio,
+                "format": "wav"
+            }
+        });
+
+        let resp = self
+            .client
+            .post(&self.cfg.endpoint_url)
+            .bearer_auth(self.cfg.api_key.trim())
+            .header("HTTP-Referer", OPENROUTER_REFERER)
+            .header("X-Title", OPENROUTER_APP_TITLE)
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|e| {
+                if e.is_timeout() {
+                    AsrError::Timeout
+                } else {
+                    AsrError::Connect(e.to_string())
+                }
+            })?;
+
+        let status = resp.status();
+        let body = resp
+            .text()
+            .await
+            .map_err(|e| AsrError::Connect(e.to_string()))?;
+
+        if !status.is_success() {
+            let err_msg = serde_json::from_str::<OpenRouterErrorEnvelope>(&body)
+                .ok()
+                .and_then(|env| env.error)
+                .and_then(|detail| detail.message)
+                .filter(|m| !m.trim().is_empty())
+                .unwrap_or_else(|| body.trim().to_string());
+            return Err(AsrError::TaskFailed {
+                code: status.as_u16().to_string(),
+                message: err_msg,
+            });
+        }
+
+        let parsed: OpenRouterSttResponse =
+            serde_json::from_str(&body).map_err(|e| AsrError::Protocol(e.to_string()))?;
+        Ok(parsed.text.trim().to_string())
+    }
+}
+
+struct OpenRouterSttSession {
+    provider: OpenRouterSttAsr,
+    pcm_buffer: Vec<u8>,
+}
+
+#[async_trait]
+impl AsrSession for OpenRouterSttSession {
+    async fn send_audio(&mut self, pcm_16k_mono: Vec<u8>) -> Result<(), AsrError> {
+        if pcm_16k_mono.is_empty() {
+            return Ok(());
+        }
+        let remaining = MAX_BUFFERED_PCM_BYTES.saturating_sub(self.pcm_buffer.len());
+        if remaining == 0 {
+            return Ok(());
+        }
+        let take = pcm_16k_mono.len().min(remaining);
+        self.pcm_buffer.extend_from_slice(&pcm_16k_mono[..take]);
+        Ok(())
+    }
+
+    async fn finish(self: Box<Self>) -> Result<String, AsrError> {
+        if self.pcm_buffer.is_empty() {
+            return Ok(String::new());
+        }
+        self.provider.transcribe_pcm(&self.pcm_buffer).await
+    }
+
+    async fn abort(self: Box<Self>) {
+        // Drop local PCM buffer without performing any network request.
+    }
+}
+
+#[async_trait]
+impl AsrProvider for OpenRouterSttAsr {
+    async fn open_session(&self) -> Result<Box<dyn AsrSession>, AsrError> {
+        Ok(Box::new(OpenRouterSttSession {
+            provider: self.clone(),
+            pcm_buffer: Vec::with_capacity(64 * 1024),
+        }))
+    }
+
+    async fn test_connection(&self) -> Result<(), AsrError> {
+        // 0.25s silent 16kHz 16-bit mono PCM (~8 KB) validates endpoint, key, and STT model.
+        let probe_pcm = vec![0u8; (TARGET_SAMPLE_RATE as usize / 4) * 2];
+        let _ = self.transcribe_pcm(&probe_pcm).await?;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Cursor;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
     use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
 
@@ -533,5 +731,140 @@ mod tests {
         let v_fun: serde_json::Value =
             serde_json::from_str(&fun.build_run_task_json("t2")).unwrap();
         assert!(v_fun["payload"]["parameters"].get("vad_model").is_none());
+    }
+
+    #[test]
+    fn encode_pcm16_to_wav_produces_valid_hound_readable_wav() {
+        let samples: Vec<i16> = vec![0, 1200, -1200, 3400, -3400, 0];
+        let mut pcm = Vec::with_capacity(samples.len() * 2);
+        for s in &samples {
+            pcm.extend_from_slice(&s.to_le_bytes());
+        }
+
+        let wav = encode_pcm16_to_wav(&pcm, TARGET_SAMPLE_RATE, 1);
+        let mut reader = hound::WavReader::new(Cursor::new(wav)).unwrap();
+        let spec = reader.spec();
+        assert_eq!(spec.channels, 1);
+        assert_eq!(spec.sample_rate, TARGET_SAMPLE_RATE);
+        assert_eq!(spec.bits_per_sample, 16);
+        let decoded: Vec<i16> = reader.samples::<i16>().map(Result::unwrap).collect();
+        assert_eq!(decoded, samples);
+    }
+
+    async fn read_full_http_request(sock: &mut tokio::net::TcpStream) -> String {
+        let mut data = Vec::new();
+        let mut buf = [0u8; 4096];
+        let mut expected_total: Option<usize> = None;
+
+        loop {
+            let n = sock.read(&mut buf).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            data.extend_from_slice(&buf[..n]);
+            if expected_total.is_none() {
+                if let Some(pos) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let headers = String::from_utf8_lossy(&data[..pos]).to_ascii_lowercase();
+                    let cl = headers
+                        .lines()
+                        .find_map(|line| line.strip_prefix("content-length:"))
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    expected_total = Some(pos + 4 + cl);
+                }
+            }
+            if let Some(total) = expected_total {
+                if data.len() >= total {
+                    break;
+                }
+            }
+        }
+        String::from_utf8_lossy(&data).to_string()
+    }
+
+    #[tokio::test]
+    async fn openrouter_stt_encodes_wav_and_parses_transcript() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let req = read_full_http_request(&mut sock).await;
+            let lower = req.to_ascii_lowercase();
+            assert!(lower.starts_with("post /api/v1/audio/transcriptions "));
+            assert!(lower.contains("authorization: bearer sk-or-test-key"));
+            assert!(lower.contains("x-title: voice input"));
+
+            let (_, body_str) = req.split_once("\r\n\r\n").unwrap();
+            let json_body: serde_json::Value = serde_json::from_str(body_str).unwrap();
+            assert_eq!(json_body["model"], "openai/gpt-4o-mini-transcribe");
+            assert_eq!(json_body["input_audio"]["format"], "wav");
+            let b64 = json_body["input_audio"]["data"].as_str().unwrap();
+            let wav = base64::engine::general_purpose::STANDARD.decode(b64).unwrap();
+            let reader = hound::WavReader::new(Cursor::new(wav)).unwrap();
+            assert_eq!(reader.spec().sample_rate, TARGET_SAMPLE_RATE);
+            assert_eq!(reader.len(), 1600);
+
+            let resp_body = r#"{"text":"你好，这是 OpenRouter 语音转文字测试。"}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp_body.len(),
+                resp_body
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let provider = OpenRouterSttAsr::new(OpenRouterAsrConfig::new(
+            format!("http://{}/api/v1/audio/transcriptions", addr),
+            "sk-or-test-key".into(),
+            "openai/gpt-4o-mini-transcribe".into(),
+        ))
+        .unwrap();
+
+        let mut session = provider.open_session().await.unwrap();
+        session.send_audio(vec![0u8; 3200]).await.unwrap();
+        let text = session.finish().await.unwrap();
+        server.await.unwrap();
+
+        assert_eq!(text, "你好，这是 OpenRouter 语音转文字测试。");
+    }
+
+    #[tokio::test]
+    async fn openrouter_stt_surfaces_structured_error_and_handles_empty_audio() {
+        let provider_empty = OpenRouterSttAsr::new(OpenRouterAsrConfig::new(
+            "http://127.0.0.1:1/never-called".into(),
+            "sk-or-empty".into(),
+            "openai/whisper-1".into(),
+        ))
+        .unwrap();
+        let empty_sess = provider_empty.open_session().await.unwrap();
+        assert_eq!(empty_sess.finish().await.unwrap(), "");
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let _ = read_full_http_request(&mut sock).await;
+            let body = r#"{"error":{"code":401,"message":"Invalid API key"}}"#;
+            let resp = format!(
+                "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let provider_err = OpenRouterSttAsr::new(OpenRouterAsrConfig::new(
+            format!("http://{}/api/v1/audio/transcriptions", addr),
+            "sk-or-bad".into(),
+            "openai/whisper-1".into(),
+        ))
+        .unwrap();
+        let err = provider_err.test_connection().await.unwrap_err();
+        server.await.unwrap();
+        assert!(matches!(
+            err,
+            AsrError::TaskFailed { ref code, ref message } if code == "401" && message == "Invalid API key"
+        ));
     }
 }

@@ -4,6 +4,9 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+const OPENROUTER_REFERER: &str = "https://github.com/Zilize/voice-input-desktop";
+const OPENROUTER_APP_TITLE: &str = "Voice Input";
+
 pub const POLISH_SYSTEM_PROMPT: &str = "\
 你是一个桌面语音输入法的书面语整理助手。你的任务是将用户的口语语音转写文本整理为清晰、自然、可直接发送或写入文档的书面表达。
 严格遵守以下规则：
@@ -17,9 +20,9 @@ pub const POLISH_SYSTEM_PROMPT: &str = "\
 pub enum PolishError {
     #[error("润色请求失败: {0}")]
     Http(String),
-    #[error("百炼接口返回异常 ({status}): {body}")]
+    #[error("润色接口返回异常 ({status}): {body}")]
     ApiStatus { status: u16, body: String },
-    #[error("百炼接口响应解析失败: {0}")]
+    #[error("润色接口响应解析失败: {0}")]
     InvalidResponse(String),
 }
 
@@ -30,29 +33,40 @@ pub trait TextPolisher: Send + Sync {
 }
 
 #[derive(Debug, Clone)]
-pub struct BailianPolishConfig {
+pub struct OpenAiPolishConfig {
     pub endpoint_url: String,
     pub api_key: String,
     pub model: String,
     pub timeout: Duration,
+    pub send_openrouter_headers: bool,
 }
 
-impl BailianPolishConfig {
+impl OpenAiPolishConfig {
     pub fn new(endpoint_url: String, api_key: String, model: String) -> Self {
         Self {
             endpoint_url,
             api_key,
             model,
-            timeout: Duration::from_secs(6),
+            timeout: Duration::from_secs(8),
+            send_openrouter_headers: false,
         }
+    }
+
+    pub fn with_openrouter_headers(mut self, enabled: bool) -> Self {
+        self.send_openrouter_headers = enabled;
+        self
     }
 }
 
+pub type BailianPolishConfig = OpenAiPolishConfig;
+
 #[derive(Debug, Clone)]
-pub struct BailianQwenPolisher {
-    cfg: BailianPolishConfig,
+pub struct OpenAiCompatiblePolisher {
+    cfg: OpenAiPolishConfig,
     client: reqwest::Client,
 }
+
+pub type BailianQwenPolisher = OpenAiCompatiblePolisher;
 
 #[derive(Serialize)]
 struct ChatRequest<'a> {
@@ -80,11 +94,12 @@ struct ChatChoice {
 
 #[derive(Deserialize)]
 struct ChatChoiceMessage {
-    content: String,
+    #[serde(default)]
+    content: Option<String>,
 }
 
-impl BailianQwenPolisher {
-    pub fn new(cfg: BailianPolishConfig) -> Result<Self, PolishError> {
+impl OpenAiCompatiblePolisher {
+    pub fn new(cfg: OpenAiPolishConfig) -> Result<Self, PolishError> {
         crate::init_tls_provider();
         let client = reqwest::Client::builder()
             .timeout(cfg.timeout)
@@ -92,10 +107,23 @@ impl BailianQwenPolisher {
             .map_err(|e| PolishError::Http(e.to_string()))?;
         Ok(Self { cfg, client })
     }
+
+    fn build_post(&self) -> reqwest::RequestBuilder {
+        let mut req = self
+            .client
+            .post(&self.cfg.endpoint_url)
+            .bearer_auth(self.cfg.api_key.trim());
+        if self.cfg.send_openrouter_headers {
+            req = req
+                .header("HTTP-Referer", OPENROUTER_REFERER)
+                .header("X-Title", OPENROUTER_APP_TITLE);
+        }
+        req
+    }
 }
 
 #[async_trait]
-impl TextPolisher for BailianQwenPolisher {
+impl TextPolisher for OpenAiCompatiblePolisher {
     async fn polish(&self, raw_text: &str) -> Result<String, PolishError> {
         let trimmed = raw_text.trim();
         if trimmed.is_empty() {
@@ -119,9 +147,7 @@ impl TextPolisher for BailianQwenPolisher {
         };
 
         let resp = self
-            .client
-            .post(&self.cfg.endpoint_url)
-            .bearer_auth(self.cfg.api_key.trim())
+            .build_post()
             .json(&payload)
             .send()
             .await
@@ -146,7 +172,8 @@ impl TextPolisher for BailianQwenPolisher {
             .choices
             .into_iter()
             .next()
-            .map(|c| c.message.content.trim().to_string())
+            .and_then(|c| c.message.content)
+            .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .ok_or_else(|| PolishError::InvalidResponse("模型返回内容为空".into()))?;
 
@@ -171,9 +198,7 @@ impl TextPolisher for BailianQwenPolisher {
         };
 
         let resp = self
-            .client
-            .post(&self.cfg.endpoint_url)
-            .bearer_auth(self.cfg.api_key.trim())
+            .build_post()
             .json(&payload)
             .send()
             .await
@@ -221,7 +246,7 @@ mod tests {
             sock.write_all(resp.as_bytes()).await.unwrap();
         });
 
-        let polisher = BailianQwenPolisher::new(BailianPolishConfig::new(
+        let polisher = OpenAiCompatiblePolisher::new(OpenAiPolishConfig::new(
             format!("http://{}/compatible-mode/v1/chat/completions", addr),
             "sk-test-key".into(),
             "qwen-turbo".into(),
@@ -234,8 +259,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn openrouter_mode_attaches_attribution_headers() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+            assert!(req.contains("x-title: voice input"));
+            assert!(req.contains("http-referer: https://github.com/zilize/voice-input-desktop"));
+
+            let body = r#"{"choices":[{"message":{"content":"OK"}}]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let polisher = OpenAiCompatiblePolisher::new(
+            OpenAiPolishConfig::new(
+                format!("http://{}/api/v1/chat/completions", addr),
+                "sk-or-test".into(),
+                "openai/gpt-4o-mini".into(),
+            )
+            .with_openrouter_headers(true),
+        )
+        .unwrap();
+
+        polisher.test_connection().await.unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn empty_text_short_circuits_without_network() {
-        let polisher = BailianQwenPolisher::new(BailianPolishConfig::new(
+        let polisher = OpenAiCompatiblePolisher::new(OpenAiPolishConfig::new(
             "http://127.0.0.1:1/never-called".into(),
             "sk-test".into(),
             "qwen-turbo".into(),
@@ -262,7 +323,7 @@ mod tests {
             sock.write_all(resp.as_bytes()).await.unwrap();
         });
 
-        let polisher = BailianQwenPolisher::new(BailianPolishConfig::new(
+        let polisher = OpenAiCompatiblePolisher::new(OpenAiPolishConfig::new(
             format!("http://{}/compatible-mode/v1/chat/completions", addr),
             "sk-invalid".into(),
             "qwen-turbo".into(),

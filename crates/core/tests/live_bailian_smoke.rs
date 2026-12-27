@@ -3,26 +3,33 @@ use std::path::PathBuf;
 use tokio::sync::{mpsc, watch};
 use voice_input_core::asr::{AsrProvider, BailianAsrConfig, BailianRealtimeAsr};
 use voice_input_core::audio::{AudioSource, WavSimulatorSource};
-use voice_input_core::config::{AppConfig, BailianRegion};
-use voice_input_core::polisher::{BailianPolishConfig, BailianQwenPolisher, TextPolisher};
+use voice_input_core::config::{
+    ApiProvider, AppConfig, BAILIAN_SINGAPORE_BASE_URL, DEFAULT_BAILIAN_BASE_URL,
+};
+use voice_input_core::polisher::{OpenAiCompatiblePolisher, OpenAiPolishConfig, TextPolisher};
 
 fn load_live_config() -> AppConfig {
     let api_key = std::env::var("BAILIAN_API_KEY")
         .expect("请配置环境变量或 GitHub Secret: BAILIAN_API_KEY");
-    let workspace_id = std::env::var("BAILIAN_WORKSPACE_ID")
-        .expect("请配置环境变量或 GitHub Secret: BAILIAN_WORKSPACE_ID");
-    let region = match std::env::var("BAILIAN_REGION")
-        .unwrap_or_else(|_| "beijing".into())
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "singapore" => BailianRegion::Singapore,
-        _ => BailianRegion::Beijing,
-    };
+
+    let base_url = std::env::var("BAILIAN_BASE_URL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            match std::env::var("BAILIAN_REGION")
+                .unwrap_or_else(|_| "beijing".into())
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "singapore" => BAILIAN_SINGAPORE_BASE_URL.to_string(),
+                _ => DEFAULT_BAILIAN_BASE_URL.to_string(),
+            }
+        });
 
     let mut cfg = AppConfig {
-        region,
-        workspace_id,
+        provider: ApiProvider::Bailian,
+        base_url,
         api_key,
         ..Default::default()
     };
@@ -43,8 +50,8 @@ fn load_live_config() -> AppConfig {
 #[ignore = "需要真实阿里云百炼凭证，仅通过 live-bailian-smoke 工作流手动触发"]
 async fn live_bailian_asr_websocket_and_qwen_polish_smoke() {
     let cfg = load_live_config();
-    let ws_url = cfg.ws_url().expect("有效 ws_url");
-    let llm_url = cfg.llm_chat_completions_url().expect("有效 llm_url");
+    let ws_url = cfg.bailian_ws_url().expect("有效 ws_url");
+    let llm_url = cfg.chat_completions_url().expect("有效 llm_url");
 
     // 1. Real Bailian WebSocket handshake + WAV simulated streaming
     let asr = BailianRealtimeAsr::new(BailianAsrConfig::new(
@@ -89,7 +96,7 @@ async fn live_bailian_asr_websocket_and_qwen_polish_smoke() {
     println!("[live-smoke] ASR sent {frames_sent} frames, transcript = {transcript:?}");
 
     // 2. Real Qwen written-expression polishing contract check
-    let polisher = BailianQwenPolisher::new(BailianPolishConfig::new(
+    let polisher = OpenAiCompatiblePolisher::new(OpenAiPolishConfig::new(
         llm_url,
         cfg.api_key.clone(),
         cfg.polish_model.clone(),

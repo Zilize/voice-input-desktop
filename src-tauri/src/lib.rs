@@ -12,10 +12,12 @@ use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
 use tokio::sync::{mpsc, Mutex};
-use voice_input_core::asr::{AsrProvider, BailianAsrConfig, BailianRealtimeAsr};
+use voice_input_core::asr::{
+    AsrProvider, BailianAsrConfig, BailianRealtimeAsr, OpenRouterAsrConfig, OpenRouterSttAsr,
+};
 use voice_input_core::audio::{AudioSource, WavSimulatorSource};
-use voice_input_core::config::{AppConfig, AudioSourceConfig, BailianRegion, HotkeyPreset};
-use voice_input_core::polisher::{BailianPolishConfig, BailianQwenPolisher, TextPolisher};
+use voice_input_core::config::{ApiProvider, AppConfig, AudioSourceConfig, HotkeyPreset};
+use voice_input_core::polisher::{OpenAiCompatiblePolisher, OpenAiPolishConfig, TextPolisher};
 use voice_input_core::state_machine::{
     OrbUiEvent, RuntimeDeps, SessionCoordinator, SessionState, TranscriptRecord,
 };
@@ -28,12 +30,11 @@ use crate::platform::{
 
 #[derive(Debug, Clone, Serialize)]
 pub struct PublicConfigView {
-    pub region: BailianRegion,
-    pub workspace_id: String,
+    pub provider: ApiProvider,
+    pub base_url: String,
     pub api_key_masked: String,
     pub has_api_key: bool,
     pub custom_ws_url: Option<String>,
-    pub custom_llm_base_url: Option<String>,
     pub asr_model: String,
     pub polish_model: String,
     pub hotkey: HotkeyPreset,
@@ -46,12 +47,11 @@ pub struct PublicConfigView {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct SaveConfigPayload {
-    pub region: BailianRegion,
-    pub workspace_id: String,
-    /// Empty string keeps the existing saved API key unchanged.
+    pub provider: ApiProvider,
+    pub base_url: String,
+    /// Empty string keeps the existing saved API key unchanged when provider stays the same.
     pub api_key: String,
     pub custom_ws_url: Option<String>,
-    pub custom_llm_base_url: Option<String>,
     pub asr_model: String,
     pub polish_model: String,
     pub hotkey: HotkeyPreset,
@@ -106,12 +106,11 @@ fn resolve_default_demo_wav(app: &AppHandle) -> String {
 
 fn to_public_view(cfg: &AppConfig, default_demo_wav: &str) -> PublicConfigView {
     PublicConfigView {
-        region: cfg.region,
-        workspace_id: cfg.workspace_id.clone(),
+        provider: cfg.provider,
+        base_url: cfg.effective_base_url(),
         api_key_masked: cfg.masked_api_key(),
         has_api_key: !cfg.api_key.trim().is_empty(),
         custom_ws_url: cfg.custom_ws_url.clone(),
-        custom_llm_base_url: cfg.custom_llm_base_url.clone(),
         asr_model: cfg.asr_model.clone(),
         polish_model: cfg.polish_model.clone(),
         hotkey: cfg.hotkey,
@@ -123,12 +122,60 @@ fn to_public_view(cfg: &AppConfig, default_demo_wav: &str) -> PublicConfigView {
     }
 }
 
+fn normalized_base_url(provider: ApiProvider, raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        provider.default_base_url().to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn normalized_model(raw: &str, fallback: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        fallback.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn build_asr_provider(cfg: &AppConfig) -> Option<Arc<dyn AsrProvider>> {
+    match cfg.provider {
+        ApiProvider::Bailian => {
+            let ws_url = cfg.bailian_ws_url()?;
+            Some(Arc::new(BailianRealtimeAsr::new(BailianAsrConfig::new(
+                ws_url,
+                cfg.api_key.clone(),
+                cfg.asr_model.clone(),
+            ))))
+        }
+        ApiProvider::OpenRouter => {
+            let stt_url = cfg.openrouter_transcriptions_url()?;
+            let provider = OpenRouterSttAsr::new(OpenRouterAsrConfig::new(
+                stt_url,
+                cfg.api_key.clone(),
+                cfg.asr_model.clone(),
+            ))
+            .ok()?;
+            Some(Arc::new(provider))
+        }
+    }
+}
+
+fn build_polisher(cfg: &AppConfig) -> Option<Arc<dyn TextPolisher>> {
+    let llm_url = cfg.chat_completions_url()?;
+    let polish_cfg =
+        OpenAiPolishConfig::new(llm_url, cfg.api_key.clone(), cfg.polish_model.clone())
+            .with_openrouter_headers(cfg.provider == ApiProvider::OpenRouter);
+    let polisher = OpenAiCompatiblePolisher::new(polish_cfg).ok()?;
+    Some(Arc::new(polisher))
+}
+
 fn build_runtime_deps(cfg: &AppConfig, default_demo_wav: &str) -> Option<RuntimeDeps> {
     if !cfg.is_configured() {
         return None;
     }
-    let ws_url = cfg.ws_url()?;
-    let llm_url = cfg.llm_chat_completions_url()?;
 
     let audio_source: Arc<dyn AudioSource> = match &cfg.audio_source {
         AudioSourceConfig::Microphone { device_name } => {
@@ -144,21 +191,13 @@ fn build_runtime_deps(cfg: &AppConfig, default_demo_wav: &str) -> Option<Runtime
         }
     };
 
-    let asr_provider: Arc<dyn AsrProvider> = Arc::new(BailianRealtimeAsr::new(
-        BailianAsrConfig::new(ws_url, cfg.api_key.clone(), cfg.asr_model.clone()),
-    ));
-
-    let polisher = BailianQwenPolisher::new(BailianPolishConfig::new(
-        llm_url,
-        cfg.api_key.clone(),
-        cfg.polish_model.clone(),
-    ))
-    .ok()?;
+    let asr_provider = build_asr_provider(cfg)?;
+    let polisher = build_polisher(cfg)?;
 
     Some(RuntimeDeps {
         audio_source,
         asr_provider,
-        polisher: Arc::new(polisher),
+        polisher,
         injector: create_platform_injector(),
         silence_timeout: Duration::from_secs(cfg.silence_timeout_secs.max(5)),
     })
@@ -196,21 +235,30 @@ async fn save_config(
     payload: SaveConfigPayload,
 ) -> Result<PublicConfigView, String> {
     let mut cfg = state.config.lock().await;
-    cfg.region = payload.region;
-    cfg.workspace_id = payload.workspace_id.trim().to_string();
-    if !payload.api_key.trim().is_empty() {
-        cfg.api_key = payload.api_key.trim().to_string();
+    let provider_changed = cfg.provider != payload.provider;
+    cfg.provider = payload.provider;
+    cfg.base_url = normalized_base_url(payload.provider, &payload.base_url);
+
+    let incoming_key = payload.api_key.trim();
+    if !incoming_key.is_empty() {
+        cfg.api_key = incoming_key.to_string();
+    } else if provider_changed {
+        // Prevent silently reusing another provider's API key after switching providers.
+        cfg.api_key.clear();
     }
-    cfg.custom_ws_url = payload
-        .custom_ws_url
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    cfg.custom_llm_base_url = payload
-        .custom_llm_base_url
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    cfg.asr_model = payload.asr_model.trim().to_string();
-    cfg.polish_model = payload.polish_model.trim().to_string();
+
+    cfg.custom_ws_url = match payload.provider {
+        ApiProvider::Bailian => payload
+            .custom_ws_url
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        ApiProvider::OpenRouter => None,
+    };
+    cfg.asr_model = normalized_model(&payload.asr_model, payload.provider.default_asr_model());
+    cfg.polish_model = normalized_model(
+        &payload.polish_model,
+        payload.provider.default_polish_model(),
+    );
     cfg.hotkey = payload.hotkey;
     cfg.audio_source = payload.audio_source;
     cfg.silence_timeout_secs = payload.silence_timeout_secs.clamp(5, 120);
@@ -223,85 +271,90 @@ async fn save_config(
 }
 
 #[tauri::command]
-async fn test_bailian_connection(
+async fn test_api_connection(
     state: State<'_, Arc<AppRuntime>>,
     payload: SaveConfigPayload,
 ) -> Result<ConnectionTestResult, String> {
-    let existing_key = state.config.lock().await.api_key.clone();
-    let effective_key = if payload.api_key.trim().is_empty() {
+    let (existing_provider, existing_key) = {
+        let guard = state.config.lock().await;
+        (guard.provider, guard.api_key.clone())
+    };
+    let effective_key = if !payload.api_key.trim().is_empty() {
+        payload.api_key.trim().to_string()
+    } else if existing_provider == payload.provider {
         existing_key
     } else {
-        payload.api_key.trim().to_string()
+        String::new()
     };
 
     let candidate = AppConfig {
-        region: payload.region,
-        workspace_id: payload.workspace_id.trim().to_string(),
+        provider: payload.provider,
+        base_url: normalized_base_url(payload.provider, &payload.base_url),
         api_key: effective_key,
-        custom_ws_url: payload
-            .custom_ws_url
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty()),
-        custom_llm_base_url: payload
-            .custom_llm_base_url
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty()),
-        asr_model: payload.asr_model.trim().to_string(),
-        polish_model: payload.polish_model.trim().to_string(),
+        custom_ws_url: match payload.provider {
+            ApiProvider::Bailian => payload
+                .custom_ws_url
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            ApiProvider::OpenRouter => None,
+        },
+        asr_model: normalized_model(&payload.asr_model, payload.provider.default_asr_model()),
+        polish_model: normalized_model(
+            &payload.polish_model,
+            payload.provider.default_polish_model(),
+        ),
         hotkey: payload.hotkey,
         audio_source: payload.audio_source,
         silence_timeout_secs: payload.silence_timeout_secs,
         service_enabled: false,
     };
 
-    if !candidate.is_configured() {
+    if candidate.api_key.trim().is_empty() {
         return Ok(ConnectionTestResult {
             ok: false,
-            message: "请先填写阿里云百炼 API Key 与 Workspace ID".into(),
+            message: format!("请先填写 {} API Key", candidate.provider.display_name()),
         });
     }
 
-    let Some(ws_url) = candidate.ws_url() else {
+    if !candidate.is_configured() {
         return Ok(ConnectionTestResult {
             ok: false,
-            message: "流式 ASR 接口地址无效".into(),
+            message: "Base URL 或自定义 WebSocket 地址格式无效".into(),
+        });
+    }
+
+    let Some(asr) = build_asr_provider(&candidate) else {
+        return Ok(ConnectionTestResult {
+            ok: false,
+            message: "语音识别接口地址无效".into(),
         });
     };
-    let Some(llm_url) = candidate.llm_chat_completions_url() else {
+    if let Err(e) = asr.test_connection().await {
+        return Ok(ConnectionTestResult {
+            ok: false,
+            message: format!("{} 语音识别连接失败：{e}", candidate.provider.display_name()),
+        });
+    }
+
+    let Some(polisher) = build_polisher(&candidate) else {
         return Ok(ConnectionTestResult {
             ok: false,
             message: "润色接口地址无效".into(),
         });
     };
-
-    let asr = BailianRealtimeAsr::new(BailianAsrConfig::new(
-        ws_url,
-        candidate.api_key.clone(),
-        candidate.asr_model.clone(),
-    ));
-    if let Err(e) = asr.test_connection().await {
-        return Ok(ConnectionTestResult {
-            ok: false,
-            message: format!("百炼流式 ASR 握手失败：{e}"),
-        });
-    }
-
-    let polisher = BailianQwenPolisher::new(BailianPolishConfig::new(
-        llm_url,
-        candidate.api_key.clone(),
-        candidate.polish_model.clone(),
-    ))
-    .map_err(|e| e.to_string())?;
     if let Err(e) = polisher.test_connection().await {
         return Ok(ConnectionTestResult {
             ok: false,
-            message: format!("ASR 已通，但 Qwen 润色接口校验失败：{e}"),
+            message: format!("语音识别已通，但润色接口校验失败：{e}"),
         });
     }
 
     Ok(ConnectionTestResult {
         ok: true,
-        message: "连接正常：百炼流式 ASR 与 Qwen 润色接口均已就绪".into(),
+        message: format!(
+            "连接正常：{} 识别与润色接口均已就绪",
+            candidate.provider.display_name()
+        ),
     })
 }
 
@@ -329,7 +382,7 @@ async fn set_service_enabled(
 ) -> Result<PublicConfigView, String> {
     let mut cfg = state.config.lock().await;
     if enabled && !cfg.is_configured() {
-        return Err("请先配置阿里云百炼 API Key 和 Workspace ID 后再启用".into());
+        return Err("请先配置 API Key 后再启用".into());
     }
     cfg.service_enabled = enabled;
     storage::save_config(&cfg)?;
@@ -643,7 +696,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_config,
             save_config,
-            test_bailian_connection,
+            test_api_connection,
             list_audio_devices,
             get_app_status,
             set_service_enabled,

@@ -15,6 +15,14 @@ body,
   height: 100%;
 }
 
+/* Frameless transparent window mode for native Tauri Settings window */
+html.settings-frameless,
+html.settings-frameless body,
+html.settings-frameless #root {
+  background: transparent !important;
+  overflow: hidden !important;
+}
+
 /* Transparent canvas mode dedicated to the floating bottom-right Orb window */
 html.orb-mode,
 html.orb-mode body,
@@ -23,6 +31,24 @@ html.orb-mode #root {
   overflow: hidden !important;
   user-select: none;
   pointer-events: none;
+}
+
+/* Subtle slim scrollbar inside custom frameless body when Advanced panel expands */
+.frameless-scroll::-webkit-scrollbar {
+  width: 5px;
+}
+
+.frameless-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.frameless-scroll::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.35);
+  border-radius: 9999px;
+}
+
+.frameless-scroll::-webkit-scrollbar-thumb:hover {
+  background: rgba(100, 116, 139, 0.55);
 }
 
 @keyframes orb-spin {

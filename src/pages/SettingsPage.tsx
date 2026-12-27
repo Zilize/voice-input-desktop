@@ -6,58 +6,78 @@ import {
   ChevronUp,
   Eye,
   EyeOff,
-  FileAudio,
-  Keyboard,
+  HelpCircle,
   Mic,
+  Minus,
   Play,
-  Power,
   Sparkles,
+  X,
 } from "lucide-react";
+import { InfoTooltip } from "../components/InfoTooltip";
 import {
+  BAILIAN_SINGAPORE_BASE_URL,
+  DEFAULT_BAILIAN_BASE_URL,
+  closeSettingsWindow,
+  defaultBaseUrlFor,
+  defaultModelsFor,
   getConfig,
+  hasNativeTauri,
   isTauriRuntime,
   listAudioDevices,
   listenConfigStatus,
+  minimizeSettingsWindow,
   previewOrbUi,
   saveConfig,
   setServiceEnabled,
-  testBailianConnection,
+  startSettingsWindowDrag,
+  testApiConnection,
 } from "../lib/tauri";
 import type {
+  ApiProvider,
   AudioSourceConfig,
-  BailianRegion,
   HotkeyPreset,
   PublicConfigView,
   SaveConfigPayload,
 } from "../types/ipc";
 
-const HOTKEY_OPTIONS: Array<{ value: HotkeyPreset; label: string; hint: string }> = [
-  { value: "alt_space", label: "Alt + Space", hint: "推荐 · 低冲突组合短按" },
-  { value: "right_alt", label: "右 Alt（短按）", hint: "单手顺手 · 自动抑制菜单栏聚焦" },
-  { value: "right_ctrl", label: "右 Ctrl（短按）", hint: "纯单键短按" },
-  { value: "ctrl_shift_space", label: "Ctrl + Shift + Space", hint: "经典全局组合键" },
+const HOTKEY_OPTIONS: Array<{ value: HotkeyPreset; label: string }> = [
+  { value: "alt_space", label: "Alt + Space" },
+  { value: "right_alt", label: "右 Alt" },
+  { value: "right_ctrl", label: "右 Ctrl" },
+  { value: "ctrl_shift_space", label: "Ctrl + Shift + Space" },
 ];
 
-const ASR_MODEL_OPTIONS = [
-  { value: "qwen-audio-3.1-asr-flash-message", label: "qwen-audio-3.1-asr-flash-message（语音输入法推荐）" },
-  { value: "fun-asr-realtime", label: "fun-asr-realtime（稳定通用流式）" },
-  { value: "qwen-audio-3.1-asr-flash-streaming", label: "qwen-audio-3.1-asr-flash-streaming（持续转写）" },
-  { value: "paraformer-realtime-v2", label: "paraformer-realtime-v2（经典多语种）" },
-];
+const ASR_PRESETS: Record<ApiProvider, string[]> = {
+  bailian: [
+    "qwen-audio-3.1-asr-flash-message",
+    "fun-asr-realtime",
+    "qwen-audio-3.1-asr-flash-streaming",
+    "paraformer-realtime-v2",
+  ],
+  open_router: [
+    "openai/gpt-4o-mini-transcribe",
+    "openai/whisper-large-v3-turbo",
+    "openai/whisper-1",
+    "qwen/qwen-audio-3.1-asr-flash",
+  ],
+};
 
-const POLISH_MODEL_OPTIONS = [
-  { value: "qwen-turbo", label: "qwen-turbo（极速低延迟推荐）" },
-  { value: "qwen-flash", label: "qwen-flash（超轻量）" },
-  { value: "qwen-plus", label: "qwen-plus（更强书面表达）" },
-];
+const POLISH_PRESETS: Record<ApiProvider, string[]> = {
+  bailian: ["qwen-turbo", "qwen-flash", "qwen-plus"],
+  open_router: [
+    "openai/gpt-4o-mini",
+    "google/gemini-2.5-flash-lite",
+    "qwen/qwen-turbo",
+  ],
+};
 
 export function SettingsPage() {
   const [config, setConfig] = useState<PublicConfigView | null>(null);
   const [devices, setDevices] = useState<string[]>([]);
 
   // Form state
-  const [region, setRegion] = useState<BailianRegion>("beijing");
-  const [workspaceId, setWorkspaceId] = useState("");
+  const [provider, setProvider] = useState<ApiProvider>("bailian");
+  const [baseUrl, setBaseUrl] = useState(DEFAULT_BAILIAN_BASE_URL);
   const [apiKeyInput, setApiKeyInput] = useState("");
   const [showKey, setShowKey] = useState(false);
   const [hotkey, setHotkey] = useState<HotkeyPreset>("alt_space");
@@ -68,12 +88,21 @@ export function SettingsPage() {
   const [polishModel, setPolishModel] = useState("qwen-turbo");
   const [silenceTimeout, setSilenceTimeout] = useState(20);
   const [customWsUrl, setCustomWsUrl] = useState("");
-  const [customLlmUrl, setCustomLlmUrl] = useState("");
 
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [testing, setTesting] = useState(false);
   const [saving, setSaving] = useState(false);
   const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+
+  // Enable transparent frameless document background in native Tauri window.
+  useEffect(() => {
+    if (hasNativeTauri()) {
+      document.documentElement.classList.add("settings-frameless");
+    }
+    return () => {
+      document.documentElement.classList.remove("settings-frameless");
+    };
+  }, []);
 
   useEffect(() => {
     let unlisten: (() => void) | undefined;
@@ -100,46 +129,67 @@ export function SettingsPage() {
 
   function hydrateForm(cfg: PublicConfigView, availableDevs: string[]) {
     setConfig(cfg);
-    setRegion(cfg.region);
-    setWorkspaceId(cfg.workspace_id);
+    setProvider(cfg.provider);
+    setBaseUrl(cfg.base_url || defaultBaseUrlFor(cfg.provider));
     setApiKeyInput("");
     setHotkey(cfg.hotkey);
     setAsrModel(cfg.asr_model);
     setPolishModel(cfg.polish_model);
     setSilenceTimeout(cfg.silence_timeout_secs);
     setCustomWsUrl(cfg.custom_ws_url ?? "");
-    setCustomLlmUrl(cfg.custom_llm_base_url ?? "");
 
     if (cfg.audio_source.mode === "simulator") {
       setAudioMode("simulator");
       setSimWavPath(cfg.audio_source.wav_path || cfg.default_demo_wav);
+    } else if (availableDevs.length === 0 && !cfg.is_configured) {
+      setAudioMode("simulator");
+      setSimWavPath(cfg.default_demo_wav);
     } else {
-      // If no microphone exists on this machine yet, default cleanly to Simulator so user can test immediately.
-      if (availableDevs.length === 0 && !cfg.is_configured) {
-        setAudioMode("simulator");
-        setSimWavPath(cfg.default_demo_wav);
-      } else {
-        setAudioMode("microphone");
-        setMicDevice(cfg.audio_source.device_name ?? "");
-        setSimWavPath(cfg.default_demo_wav);
-      }
+      setAudioMode("microphone");
+      setMicDevice(cfg.audio_source.device_name ?? "");
+      setSimWavPath(cfg.default_demo_wav);
+    }
+  }
+
+  function handleProviderChange(next: ApiProvider) {
+    if (next === provider) return;
+    setProvider(next);
+    setFeedback(null);
+    setApiKeyInput("");
+
+    if (config && config.provider === next) {
+      setBaseUrl(config.base_url || defaultBaseUrlFor(next));
+      setAsrModel(config.asr_model);
+      setPolishModel(config.polish_model);
+      setCustomWsUrl(config.custom_ws_url ?? "");
+    } else {
+      const defaults = defaultModelsFor(next);
+      setBaseUrl(defaultBaseUrlFor(next));
+      setAsrModel(defaults.asr);
+      setPolishModel(defaults.polish);
+      setCustomWsUrl("");
     }
   }
 
   function buildPayload(enableAfterSave: boolean): SaveConfigPayload {
     const audio_source: AudioSourceConfig =
       audioMode === "simulator"
-        ? { mode: "simulator", wav_path: simWavPath.trim() || config?.default_demo_wav || "samples/demo_speech_16k_mono.wav" }
+        ? {
+            mode: "simulator",
+            wav_path:
+              simWavPath.trim() ||
+              config?.default_demo_wav ||
+              "samples/demo_speech_16k_mono.wav",
+          }
         : { mode: "microphone", device_name: micDevice.trim() || null };
 
     return {
-      region,
-      workspace_id: workspaceId.trim(),
+      provider,
+      base_url: baseUrl.trim() || defaultBaseUrlFor(provider),
       api_key: apiKeyInput.trim(),
-      custom_ws_url: customWsUrl.trim() || null,
-      custom_llm_base_url: customLlmUrl.trim() || null,
-      asr_model: asrModel,
-      polish_model: polishModel,
+      custom_ws_url: provider === "bailian" ? customWsUrl.trim() || null : null,
+      asr_model: asrModel.trim() || defaultModelsFor(provider).asr,
+      polish_model: polishModel.trim() || defaultModelsFor(provider).polish,
       hotkey,
       audio_source,
       silence_timeout_secs: silenceTimeout,
@@ -147,15 +197,19 @@ export function SettingsPage() {
     };
   }
 
+  const sameSavedProvider = Boolean(config && config.provider === provider);
+  const hasSavedKeyForCurrentProvider = sameSavedProvider && Boolean(config?.has_api_key);
   const hasPendingCredentials =
-    (Boolean(apiKeyInput.trim()) || Boolean(config?.has_api_key)) &&
-    (Boolean(workspaceId.trim()) || (Boolean(customWsUrl.trim()) && Boolean(customLlmUrl.trim())));
+    (Boolean(apiKeyInput.trim()) || hasSavedKeyForCurrentProvider) &&
+    Boolean(baseUrl.trim());
 
   async function handleTest() {
     setTesting(true);
     setFeedback(null);
     try {
-      const res = await testBailianConnection(buildPayload(config?.service_enabled ?? false));
+      const res = await testApiConnection(
+        buildPayload(config?.service_enabled ?? false),
+      );
       setFeedback({ ok: res.ok, text: res.message });
     } catch (err) {
       setFeedback({ ok: false, text: String(err) });
@@ -172,17 +226,11 @@ export function SettingsPage() {
       setConfig(updated);
       setApiKeyInput("");
       if (updated.is_configured && updated.service_enabled) {
-        setFeedback({
-          ok: true,
-          text: "配置已保存并启用！关闭此窗口即可静默常驻托盘等待唤出。",
-        });
+        setFeedback({ ok: true, text: "已保存并启用" });
       } else if (!updated.is_configured) {
-        setFeedback({
-          ok: false,
-          text: "请填写完整的阿里云百炼 API Key 与 Workspace ID 后才能启用。",
-        });
+        setFeedback({ ok: false, text: "请填写有效的 Base URL 与 API Key" });
       } else {
-        setFeedback({ ok: true, text: "配置已保存（当前处于暂停状态）。" });
+        setFeedback({ ok: true, text: "配置已保存" });
       }
     } catch (err) {
       setFeedback({ ok: false, text: String(err) });
@@ -202,166 +250,362 @@ export function SettingsPage() {
     }
   }
 
+  function handleTitlebarMouseDown(e: React.MouseEvent<HTMLElement>) {
+    if (e.button !== 0) return;
+    const target = e.target as HTMLElement;
+    if (target.closest("button, a, input, select")) return;
+    void startSettingsWindowDrag();
+  }
+
   const currentHotkeyLabel =
     HOTKEY_OPTIONS.find((o) => o.value === hotkey)?.label ?? "Alt + Space";
+  const native = hasNativeTauri();
 
   return (
-    <div className="min-h-screen bg-slate-50 text-slate-900 px-6 py-5 select-none">
-      <div className="mx-auto max-w-[492px] space-y-4">
-        {/* Header */}
-        <header className="flex items-center justify-between">
-          <div className="flex items-center gap-2.5">
-            <div className="flex h-9 w-9 items-center justify-center rounded-full bg-slate-900 text-sky-400 shadow-sm">
-              <Mic className="h-4.5 w-4.5" />
+    <div
+      className={
+        native
+          ? "h-screen w-screen p-3 bg-transparent select-none"
+          : "h-screen w-screen flex items-center justify-center p-4 bg-[radial-gradient(circle_at_top,_#f1f5f9_0%,_#e2e8f0_100%)] select-none"
+      }
+    >
+      {/* Custom Frameless Window Surface */}
+      <div
+        data-testid="settings-window"
+        className={`flex flex-col overflow-hidden rounded-[20px] border border-slate-200/90 bg-gradient-to-b from-white via-white to-slate-50/95 text-slate-900 shadow-[0_22px_48px_-14px_rgba(15,23,42,0.24),0_4px_14px_-2px_rgba(15,23,42,0.08)] ring-1 ring-white/80 ${
+          native
+            ? "h-full w-full"
+            : "w-full max-w-[476px] h-[566px] max-h-full"
+        }`}
+      >
+        {/* Custom Draggable Titlebar */}
+        <header
+          data-tauri-drag-region
+          data-testid="custom-titlebar"
+          onMouseDown={handleTitlebarMouseDown}
+          className="relative flex h-12 shrink-0 items-center justify-between border-b border-slate-100/90 bg-white/80 px-4 backdrop-blur-md cursor-default"
+        >
+          <div className="flex items-center gap-2.5" data-tauri-drag-region>
+            <div className="flex h-7 w-7 items-center justify-center rounded-full bg-slate-900 text-sky-400 shadow-xs">
+              <Mic className="h-3.5 w-3.5" />
             </div>
-            <div>
-              <h1 className="text-base font-semibold tracking-tight text-slate-900">
-                Voice Input
-              </h1>
-              <p className="text-xs text-slate-500">Windows 系统级书面语语音输入</p>
-            </div>
-          </div>
+            <span className="text-[13.5px] font-semibold tracking-tight text-slate-900">
+              Voice Input
+            </span>
 
-          <div className="flex items-center gap-2">
-            {!isTauriRuntime() && (
-              <a
-                href="#/orb"
-                className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-100 transition"
-              >
-                预览悬浮圆圈
-              </a>
-            )}
+            {/* Compact Status Pill */}
             <button
               type="button"
               disabled={!config?.is_configured}
-              onClick={handleToggleEnabled}
-              className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-medium transition ${
+              onClick={() => void handleToggleEnabled()}
+              className={`ml-0.5 inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-medium transition ${
                 !config?.is_configured
-                  ? "cursor-not-allowed bg-slate-200/70 text-slate-400"
+                  ? "cursor-not-allowed bg-amber-50 text-amber-700 ring-1 ring-amber-200/80"
                   : config.service_enabled
-                    ? "bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200 hover:bg-emerald-100"
-                    : "bg-white text-slate-600 ring-1 ring-slate-200 hover:bg-slate-100"
+                    ? "bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200/80 hover:bg-emerald-100/80"
+                    : "bg-slate-100 text-slate-600 ring-1 ring-slate-200/80 hover:bg-slate-200/70"
               }`}
-              title={config?.is_configured ? "切换全局语音输入开关" : "请先配置百炼 API Key"}
+              title={
+                !config?.is_configured
+                  ? "保存 API Key 后自动解锁"
+                  : config.service_enabled
+                    ? "点击暂停全局监听"
+                    : "点击恢复全局监听"
+              }
             >
-              <Power className="h-3.5 w-3.5" />
+              <span
+                className={`h-1.5 w-1.5 rounded-full ${
+                  !config?.is_configured
+                    ? "bg-amber-500"
+                    : config.service_enabled
+                      ? "bg-emerald-500"
+                      : "bg-slate-400"
+                }`}
+              />
               {!config?.is_configured
                 ? "未配置"
                 : config.service_enabled
-                  ? "后台已启用"
+                  ? "运行中"
                   : "已暂停"}
+            </button>
+          </div>
+
+          {/* Right Utility & Window Controls */}
+          <div className="flex items-center gap-1">
+            {isTauriRuntime() ? (
+              <button
+                type="button"
+                aria-label="预览悬浮球"
+                title="预览悬浮球"
+                onClick={() => void previewOrbUi()}
+                className="inline-flex h-7 w-7 items-center justify-center rounded-lg text-slate-400 hover:bg-slate-100 hover:text-slate-700 transition"
+              >
+                <Play className="h-3.5 w-3.5" />
+              </button>
+            ) : (
+              <a
+                href="#/orb"
+                aria-label="预览悬浮球"
+                title="预览悬浮球"
+                className="inline-flex h-7 w-7 items-center justify-center rounded-lg text-slate-400 hover:bg-slate-100 hover:text-slate-700 transition"
+              >
+                <Play className="h-3.5 w-3.5" />
+              </a>
+            )}
+
+            {/* Usage Guide Hover Popover */}
+            <InfoTooltip
+              label="使用说明"
+              align="right"
+              placement="bottom"
+              widthClass="w-72"
+              trigger={<HelpCircle className="h-3.5 w-3.5" />}
+              triggerClassName="inline-flex h-7 w-7 items-center justify-center rounded-lg text-slate-400 hover:bg-slate-100 hover:text-slate-700 focus:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/50 transition"
+              content={
+                <div className="space-y-2">
+                  <div className="font-semibold text-white">快捷使用</div>
+                  <div className="space-y-1.5 text-slate-200">
+                    <div>
+                      1. 任意输入框短按{" "}
+                      <kbd className="rounded bg-white/15 px-1.5 py-0.5 font-mono text-[10.5px] text-white">
+                        {currentHotkeyLabel}
+                      </kbd>{" "}
+                      松开开始说话
+                    </div>
+                    <div>
+                      2. 按{" "}
+                      <kbd className="rounded bg-white/15 px-1.5 py-0.5 font-mono text-[10.5px] text-white">
+                        Enter
+                      </kbd>{" "}
+                      润色并自动上屏，按{" "}
+                      <kbd className="rounded bg-white/15 px-1.5 py-0.5 font-mono text-[10.5px] text-white">
+                        Esc
+                      </kbd>{" "}
+                      取消
+                    </div>
+                    <div>
+                      3. 启用后关闭窗口将静默驻留托盘；切窗或注入失败时自动转存剪贴板
+                    </div>
+                  </div>
+                </div>
+              }
+            />
+
+            <span className="mx-1 h-3.5 w-px bg-slate-200/80" />
+
+            <button
+              type="button"
+              aria-label="最小化"
+              title="最小化"
+              onClick={() => void minimizeSettingsWindow()}
+              className="inline-flex h-7 w-7 items-center justify-center rounded-lg text-slate-400 hover:bg-slate-100 hover:text-slate-700 transition"
+            >
+              <Minus className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              aria-label="关闭窗口"
+              title={config?.service_enabled ? "隐藏到系统托盘" : "退出"}
+              onClick={() => void closeSettingsWindow()}
+              className="inline-flex h-7 w-7 items-center justify-center rounded-lg text-slate-400 hover:bg-rose-50 hover:text-rose-600 transition"
+            >
+              <X className="h-3.5 w-3.5" />
             </button>
           </div>
         </header>
 
-        {/* Gatekeeper Status Banner */}
-        {!config?.is_configured ? (
-          <div className="flex items-start gap-2.5 rounded-xl border border-amber-200/90 bg-amber-50/80 px-3.5 py-2.5 text-xs text-amber-900">
-            <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
-            <div className="leading-relaxed">
-              <span className="font-medium">请先配置阿里云百炼凭证后再启用。</span>
-              保存有效的 API Key 与 Workspace ID 前，全局快捷键保持锁定状态。
-            </div>
-          </div>
-        ) : (
-          <div className="flex items-center justify-between rounded-xl border border-emerald-200/80 bg-emerald-50/70 px-3.5 py-2.5 text-xs text-emerald-900">
-            <div className="flex items-center gap-2">
-              <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600" />
-              <span>
-                {config.service_enabled
-                  ? "已就绪 · 关闭本窗口后将静默驻留右下角托盘"
-                  : "凭证已就绪 · 点击右上角或下方按钮启用后台监听"}
-              </span>
-            </div>
-            {isTauriRuntime() && (
-              <button
-                type="button"
-                onClick={() => void previewOrbUi()}
-                className="inline-flex items-center gap-1 rounded-md bg-white/90 px-2 py-1 text-[11px] font-medium text-emerald-800 ring-1 ring-emerald-200 hover:bg-white transition"
-              >
-                <Play className="h-3 w-3" />
-                预览浮窗
-              </button>
-            )}
-          </div>
-        )}
-
-        {/* Main Clean Configuration Card */}
-        <section className="rounded-2xl border border-slate-200/90 bg-white p-4 shadow-[0_1px_2px_rgba(15,23,42,0.04)] space-y-3.5">
-          {/* Bailian Credentials */}
-          <div className="grid grid-cols-3 gap-2.5">
-            <div>
-              <label className="mb-1 block text-xs font-medium text-slate-600">
-                百炼地域
-              </label>
-              <select
-                value={region}
-                onChange={(e) => setRegion(e.target.value as BailianRegion)}
-                className="w-full rounded-lg border border-slate-200 bg-slate-50/70 px-2.5 py-2 text-xs text-slate-900 outline-none focus:border-sky-400 focus:bg-white transition"
-              >
-                <option value="beijing">华北 2（北京）</option>
-                <option value="singapore">新加坡</option>
-              </select>
-            </div>
-            <div className="col-span-2">
-              <label className="mb-1 block text-xs font-medium text-slate-600">
-                Workspace ID
-              </label>
-              <input
-                type="text"
-                value={workspaceId}
-                onChange={(e) => setWorkspaceId(e.target.value)}
-                placeholder="例如 llm-xxxxxxxx（百炼控制台业务空间 ID）"
-                className="w-full rounded-lg border border-slate-200 bg-slate-50/70 px-3 py-2 text-xs text-slate-900 placeholder:text-slate-400 outline-none focus:border-sky-400 focus:bg-white transition"
+        {/* Quiet, Focused Form Body */}
+        <main className="frameless-scroll flex-1 overflow-y-auto px-5 py-4 space-y-4">
+          {/* Provider Segmented Switch */}
+          <div className="space-y-1.5">
+            <div className="flex items-center gap-1.5">
+              <span className="text-xs font-medium text-slate-600">服务商</span>
+              <InfoTooltip
+                label="服务商说明"
+                align="left"
+                widthClass="w-72"
+                content={
+                  <div className="space-y-1.5">
+                    <div>
+                      <span className="font-semibold text-white">阿里云百炼</span>：通过 Base URL 自动连接流式 WebSocket ASR 与 Qwen 润色，无需 Workspace ID。
+                    </div>
+                    <div>
+                      <span className="font-semibold text-white">OpenRouter</span>：单 Key 统一调用 <code className="text-sky-300">/audio/transcriptions</code> 与 <code className="text-sky-300">/chat/completions</code>。
+                    </div>
+                  </div>
+                }
               />
             </div>
+
+            <div className="grid grid-cols-2 rounded-xl bg-slate-100/90 p-1 text-xs">
+              <button
+                type="button"
+                onClick={() => handleProviderChange("bailian")}
+                className={`rounded-lg py-1.5 font-medium transition ${
+                  provider === "bailian"
+                    ? "bg-white text-slate-900 shadow-xs ring-1 ring-slate-200/70"
+                    : "text-slate-500 hover:text-slate-800"
+                }`}
+              >
+                阿里云百炼
+              </button>
+              <button
+                type="button"
+                onClick={() => handleProviderChange("open_router")}
+                className={`rounded-lg py-1.5 font-medium transition ${
+                  provider === "open_router"
+                    ? "bg-white text-slate-900 shadow-xs ring-1 ring-slate-200/70"
+                    : "text-slate-500 hover:text-slate-800"
+                }`}
+              >
+                OpenRouter
+              </button>
+            </div>
           </div>
 
-          <div>
-            <div className="mb-1 flex items-center justify-between">
-              <label className="text-xs font-medium text-slate-600">
-                阿里云百炼 API Key
-              </label>
-              {config?.has_api_key && (
-                <span className="text-[11px] text-slate-400">
-                  已保存：{config.api_key_masked}（留空则保持不变）
+          {/* Base URL */}
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-1.5">
+                <label
+                  htmlFor="base-url-input"
+                  className="text-xs font-medium text-slate-600"
+                >
+                  Base URL
+                </label>
+                <InfoTooltip
+                  label="Base URL 说明"
+                  align="left"
+                  widthClass="w-72"
+                  content={
+                    provider === "bailian" ? (
+                      <div className="space-y-1">
+                        <div>支持北京/新加坡标准域名、业务空间专属域名或原生 <code className="text-sky-300">/api/v1</code> 地址，流式 WebSocket 会自动从域名推导。</div>
+                      </div>
+                    ) : (
+                      <div>
+                        默认 <code className="text-sky-300">https://openrouter.ai/api/v1</code>，也可填入兼容的代理网关地址。
+                      </div>
+                    )
+                  }
+                />
+              </div>
+
+              {provider === "bailian" && (
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() => setBaseUrl(DEFAULT_BAILIAN_BASE_URL)}
+                    className={`rounded-md px-1.5 py-0.5 text-[10.5px] font-medium transition ${
+                      baseUrl.trim() === DEFAULT_BAILIAN_BASE_URL
+                        ? "bg-slate-900 text-white"
+                        : "bg-slate-100 text-slate-500 hover:text-slate-800"
+                    }`}
+                  >
+                    北京
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setBaseUrl(BAILIAN_SINGAPORE_BASE_URL)}
+                    className={`rounded-md px-1.5 py-0.5 text-[10.5px] font-medium transition ${
+                      baseUrl.trim() === BAILIAN_SINGAPORE_BASE_URL
+                        ? "bg-slate-900 text-white"
+                        : "bg-slate-100 text-slate-500 hover:text-slate-800"
+                    }`}
+                  >
+                    新加坡
+                  </button>
+                </div>
+              )}
+            </div>
+
+            <input
+              id="base-url-input"
+              type="text"
+              value={baseUrl}
+              onChange={(e) => setBaseUrl(e.target.value)}
+              placeholder={defaultBaseUrlFor(provider)}
+              className="w-full rounded-xl border border-slate-200/90 bg-slate-50/70 px-3 py-2 font-mono text-[11.5px] text-slate-900 placeholder:text-slate-400 outline-none focus:border-sky-400 focus:bg-white focus:ring-2 focus:ring-sky-400/15 transition"
+            />
+          </div>
+
+          {/* API Key */}
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-1.5">
+                <label
+                  htmlFor="api-key-input"
+                  className="text-xs font-medium text-slate-600"
+                >
+                  API Key
+                </label>
+                <InfoTooltip
+                  label="API Key 安全说明"
+                  align="left"
+                  widthClass="w-64"
+                  content="密钥通过 Windows DPAPI 本地加密保存。已保存时留空点击保存将保持现有密钥不变。"
+                />
+              </div>
+
+              {hasSavedKeyForCurrentProvider && config?.api_key_masked && (
+                <span className="rounded-md bg-slate-100 px-1.5 py-0.5 font-mono text-[10.5px] text-slate-500">
+                  {config.api_key_masked}
                 </span>
               )}
             </div>
+
             <div className="relative">
               <input
+                id="api-key-input"
                 type={showKey ? "text" : "password"}
                 value={apiKeyInput}
                 onChange={(e) => setApiKeyInput(e.target.value)}
                 placeholder={
-                  config?.has_api_key
-                    ? "输入新的 API Key 可覆盖已保存密钥"
-                    : "sk-xxxxxxxxxxxxxxxxxxxxxxxx"
+                  hasSavedKeyForCurrentProvider
+                    ? "••••••••（留空保持不变）"
+                    : provider === "open_router"
+                      ? "sk-or-v1-..."
+                      : "sk-..."
                 }
-                className="w-full rounded-lg border border-slate-200 bg-slate-50/70 pl-3 pr-9 py-2 text-xs text-slate-900 placeholder:text-slate-400 outline-none focus:border-sky-400 focus:bg-white transition"
+                className="w-full rounded-xl border border-slate-200/90 bg-slate-50/70 pl-3 pr-9 py-2 font-mono text-xs text-slate-900 placeholder:font-sans placeholder:text-slate-400 outline-none focus:border-sky-400 focus:bg-white focus:ring-2 focus:ring-sky-400/15 transition"
               />
               <button
                 type="button"
                 onClick={() => setShowKey((s) => !s)}
-                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600"
+                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 transition"
                 aria-label="切换密钥可见性"
               >
-                {showKey ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                {showKey ? (
+                  <EyeOff className="h-3.5 w-3.5" />
+                ) : (
+                  <Eye className="h-3.5 w-3.5" />
+                )}
               </button>
             </div>
           </div>
 
-          {/* Hotkey & Audio Source */}
-          <div className="grid grid-cols-2 gap-2.5 pt-0.5">
-            <div>
-              <label className="mb-1 flex items-center gap-1 text-xs font-medium text-slate-600">
-                <Keyboard className="h-3.5 w-3.5 text-slate-400" />
-                唤出快捷键
-              </label>
+          {/* Hotkey & Audio Source Row */}
+          <div className="grid grid-cols-2 gap-3 pt-0.5">
+            <div className="space-y-1.5">
+              <div className="flex items-center gap-1.5">
+                <label
+                  htmlFor="hotkey-select"
+                  className="text-xs font-medium text-slate-600"
+                >
+                  快捷键
+                </label>
+                <InfoTooltip
+                  label="快捷键说明"
+                  align="left"
+                  widthClass="w-60"
+                  content="短按松开唤出语音输入；说话结束后按 Enter 或再按一次快捷键润色上屏，按 Esc 取消。"
+                />
+              </div>
               <select
+                id="hotkey-select"
                 value={hotkey}
                 onChange={(e) => setHotkey(e.target.value as HotkeyPreset)}
-                className="w-full rounded-lg border border-slate-200 bg-slate-50/70 px-2.5 py-2 text-xs text-slate-900 outline-none focus:border-sky-400 focus:bg-white transition"
+                className="w-full rounded-xl border border-slate-200/90 bg-slate-50/70 px-2.5 py-2 text-xs text-slate-900 outline-none focus:border-sky-400 focus:bg-white focus:ring-2 focus:ring-sky-400/15 transition"
               >
                 {HOTKEY_OPTIONS.map((opt) => (
                   <option key={opt.value} value={opt.value}>
@@ -371,19 +615,24 @@ export function SettingsPage() {
               </select>
             </div>
 
-            <div>
-              <label className="mb-1 flex items-center gap-1 text-xs font-medium text-slate-600">
-                <FileAudio className="h-3.5 w-3.5 text-slate-400" />
-                音频输入源
-              </label>
-              <div className="grid grid-cols-2 rounded-lg bg-slate-100 p-0.5 text-xs">
+            <div className="space-y-1.5">
+              <div className="flex items-center gap-1.5">
+                <span className="text-xs font-medium text-slate-600">音频源</span>
+                <InfoTooltip
+                  label="音频源说明"
+                  align="right"
+                  widthClass="w-60"
+                  content="麦克风模式通过 Windows WASAPI 实时采集；无实体麦时可切至模拟音频，按 1x 语速流式推送本地 WAV。"
+                />
+              </div>
+              <div className="grid grid-cols-2 rounded-xl bg-slate-100/90 p-0.5 text-xs">
                 <button
                   type="button"
                   onClick={() => setAudioMode("microphone")}
-                  className={`rounded-md py-1.5 font-medium transition ${
+                  className={`rounded-lg py-1.5 font-medium transition ${
                     audioMode === "microphone"
                       ? "bg-white text-slate-900 shadow-xs"
-                      : "text-slate-500 hover:text-slate-700"
+                      : "text-slate-500 hover:text-slate-800"
                   }`}
                 >
                   麦克风
@@ -391,10 +640,10 @@ export function SettingsPage() {
                 <button
                   type="button"
                   onClick={() => setAudioMode("simulator")}
-                  className={`rounded-md py-1.5 font-medium transition ${
+                  className={`rounded-lg py-1.5 font-medium transition ${
                     audioMode === "simulator"
                       ? "bg-white text-slate-900 shadow-xs"
-                      : "text-slate-500 hover:text-slate-700"
+                      : "text-slate-500 hover:text-slate-800"
                   }`}
                 >
                   模拟音频
@@ -403,52 +652,56 @@ export function SettingsPage() {
             </div>
           </div>
 
+          {/* Device or WAV path */}
           {audioMode === "microphone" ? (
-            <div>
-              <label className="mb-1 block text-xs font-medium text-slate-600">
-                输入设备（WASAPI）
+            <div className="space-y-1.5">
+              <label
+                htmlFor="mic-device-select"
+                className="block text-xs font-medium text-slate-600"
+              >
+                输入设备
               </label>
               <select
+                id="mic-device-select"
                 value={micDevice}
                 onChange={(e) => setMicDevice(e.target.value)}
-                className="w-full rounded-lg border border-slate-200 bg-slate-50/70 px-2.5 py-2 text-xs text-slate-900 outline-none focus:border-sky-400 focus:bg-white transition"
+                className="w-full rounded-xl border border-slate-200/90 bg-slate-50/70 px-2.5 py-2 text-xs text-slate-900 outline-none focus:border-sky-400 focus:bg-white focus:ring-2 focus:ring-sky-400/15 transition"
               >
-                <option value="">跟随 Windows 系统默认麦克风</option>
+                <option value="">系统默认麦克风</option>
                 {devices.map((d) => (
                   <option key={d} value={d}>
                     {d}
                   </option>
                 ))}
               </select>
-              {devices.length === 0 && (
-                <p className="mt-1 text-[11px] text-slate-400">
-                  未检测到实体麦克风，可随时切换为右侧「模拟音频」完成全链路调试。
-                </p>
-              )}
             </div>
           ) : (
-            <div>
-              <label className="mb-1 block text-xs font-medium text-slate-600">
-                模拟流式输入 WAV 路径（按 1x 真实语速推流）
+            <div className="space-y-1.5">
+              <label
+                htmlFor="sim-wav-input"
+                className="block text-xs font-medium text-slate-600"
+              >
+                模拟音频路径
               </label>
               <input
+                id="sim-wav-input"
                 type="text"
                 value={simWavPath}
                 onChange={(e) => setSimWavPath(e.target.value)}
                 placeholder="samples/demo_speech_16k_mono.wav"
-                className="w-full rounded-lg border border-slate-200 bg-slate-50/70 px-3 py-2 text-xs text-slate-900 outline-none focus:border-sky-400 focus:bg-white transition"
+                className="w-full rounded-xl border border-slate-200/90 bg-slate-50/70 px-3 py-2 font-mono text-[11.5px] text-slate-900 outline-none focus:border-sky-400 focus:bg-white focus:ring-2 focus:ring-sky-400/15 transition"
               />
             </div>
           )}
 
-          {/* Collapsible Advanced Section */}
-          <div className="border-t border-slate-100 pt-2.5">
+          {/* Collapsible Advanced Panel */}
+          <div className="border-t border-slate-100 pt-3">
             <button
               type="button"
               onClick={() => setShowAdvanced((v) => !v)}
-              className="flex w-full items-center justify-between text-xs font-medium text-slate-500 hover:text-slate-700 transition"
+              className="flex w-full items-center justify-between text-xs font-medium text-slate-500 hover:text-slate-800 transition"
             >
-              <span>高级模型与保护参数</span>
+              <span>高级设置</span>
               {showAdvanced ? (
                 <ChevronUp className="h-3.5 w-3.5" />
               ) : (
@@ -457,106 +710,140 @@ export function SettingsPage() {
             </button>
 
             {showAdvanced && (
-              <div className="mt-3 space-y-2.5">
-                <div className="grid grid-cols-2 gap-2.5">
-                  <div>
-                    <label className="mb-1 block text-[11px] font-medium text-slate-500">
-                      流式识别模型（ASR）
-                    </label>
-                    <select
-                      value={asrModel}
-                      onChange={(e) => setAsrModel(e.target.value)}
-                      className="w-full rounded-lg border border-slate-200 bg-slate-50/70 px-2 py-1.5 text-xs text-slate-800 outline-none focus:border-sky-400"
+              <div className="mt-3 space-y-3">
+                <div className="space-y-1">
+                  <div className="flex items-center gap-1">
+                    <label
+                      htmlFor="asr-model-input"
+                      className="text-[11px] font-medium text-slate-500"
                     >
-                      {ASR_MODEL_OPTIONS.map((m) => (
-                        <option key={m.value} value={m.value}>
-                          {m.label}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                  <div>
-                    <label className="mb-1 block text-[11px] font-medium text-slate-500">
-                      书面语润色模型
+                      识别模型
                     </label>
-                    <select
-                      value={polishModel}
-                      onChange={(e) => setPolishModel(e.target.value)}
-                      className="w-full rounded-lg border border-slate-200 bg-slate-50/70 px-2 py-1.5 text-xs text-slate-800 outline-none focus:border-sky-400"
-                    >
-                      {POLISH_MODEL_OPTIONS.map((m) => (
-                        <option key={m.value} value={m.value}>
-                          {m.label}
-                        </option>
-                      ))}
-                    </select>
+                    <InfoTooltip
+                      label="识别模型说明"
+                      align="left"
+                      placement="top"
+                      widthClass="w-56"
+                      content="可选择预设，或直接输入当前服务商支持的任意语音识别模型 ID。"
+                    />
                   </div>
+                  <input
+                    id="asr-model-input"
+                    list={`asr-presets-${provider}`}
+                    type="text"
+                    value={asrModel}
+                    onChange={(e) => setAsrModel(e.target.value)}
+                    className="w-full rounded-lg border border-slate-200 bg-slate-50/70 px-2.5 py-1.5 font-mono text-[11.5px] text-slate-800 outline-none focus:border-sky-400 focus:bg-white transition"
+                  />
+                  <datalist id={`asr-presets-${provider}`}>
+                    {ASR_PRESETS[provider].map((m) => (
+                      <option key={m} value={m} />
+                    ))}
+                  </datalist>
                 </div>
 
-                <div className="grid grid-cols-3 gap-2.5">
-                  <div>
-                    <label className="mb-1 block text-[11px] font-medium text-slate-500">
-                      静音超时（秒）
+                <div className="space-y-1">
+                  <label
+                    htmlFor="polish-model-input"
+                    className="block text-[11px] font-medium text-slate-500"
+                  >
+                    润色模型
+                  </label>
+                  <input
+                    id="polish-model-input"
+                    list={`polish-presets-${provider}`}
+                    type="text"
+                    value={polishModel}
+                    onChange={(e) => setPolishModel(e.target.value)}
+                    className="w-full rounded-lg border border-slate-200 bg-slate-50/70 px-2.5 py-1.5 font-mono text-[11.5px] text-slate-800 outline-none focus:border-sky-400 focus:bg-white transition"
+                  />
+                  <datalist id={`polish-presets-${provider}`}>
+                    {POLISH_PRESETS[provider].map((m) => (
+                      <option key={m} value={m} />
+                    ))}
+                  </datalist>
+                </div>
+
+                <div className="grid grid-cols-3 gap-3">
+                  <div className="space-y-1">
+                    <label
+                      htmlFor="silence-timeout-input"
+                      className="block text-[11px] font-medium text-slate-500"
+                    >
+                      静音超时 (s)
                     </label>
                     <input
+                      id="silence-timeout-input"
                       type="number"
                       min={5}
                       max={120}
                       value={silenceTimeout}
-                      onChange={(e) => setSilenceTimeout(Number(e.target.value) || 20)}
-                      className="w-full rounded-lg border border-slate-200 bg-slate-50/70 px-2.5 py-1.5 text-xs text-slate-800 outline-none focus:border-sky-400"
+                      onChange={(e) =>
+                        setSilenceTimeout(Number(e.target.value) || 20)
+                      }
+                      className="w-full rounded-lg border border-slate-200 bg-slate-50/70 px-2.5 py-1.5 text-xs text-slate-800 outline-none focus:border-sky-400 focus:bg-white transition"
                     />
                   </div>
-                  <div className="col-span-2">
-                    <label className="mb-1 block text-[11px] font-medium text-slate-500">
-                      自定义 WebSocket URL（可选）
-                    </label>
-                    <input
-                      type="text"
-                      value={customWsUrl}
-                      onChange={(e) => setCustomWsUrl(e.target.value)}
-                      placeholder="留空按地域与 Workspace ID 自动生成"
-                      className="w-full rounded-lg border border-slate-200 bg-slate-50/70 px-2.5 py-1.5 text-xs text-slate-800 outline-none focus:border-sky-400"
-                    />
-                  </div>
-                </div>
 
-                <div>
-                  <label className="mb-1 block text-[11px] font-medium text-slate-500">
-                    自定义 OpenAI 兼容 Base URL（可选）
-                  </label>
-                  <input
-                    type="text"
-                    value={customLlmUrl}
-                    onChange={(e) => setCustomLlmUrl(e.target.value)}
-                    placeholder="留空按地域与 Workspace ID 自动生成"
-                    className="w-full rounded-lg border border-slate-200 bg-slate-50/70 px-2.5 py-1.5 text-xs text-slate-800 outline-none focus:border-sky-400"
-                  />
+                  {provider === "bailian" && (
+                    <div className="col-span-2 space-y-1">
+                      <div className="flex items-center gap-1">
+                        <label
+                          htmlFor="custom-ws-input"
+                          className="text-[11px] font-medium text-slate-500"
+                        >
+                          WebSocket 覆盖
+                        </label>
+                        <InfoTooltip
+                          label="WebSocket 覆盖说明"
+                          align="right"
+                          placement="top"
+                          widthClass="w-60"
+                          content="通常保持留空即可，程序会自动从 Base URL 推导 wss://{host}/api-ws/v1/inference。"
+                        />
+                      </div>
+                      <input
+                        id="custom-ws-input"
+                        type="text"
+                        value={customWsUrl}
+                        onChange={(e) => setCustomWsUrl(e.target.value)}
+                        placeholder="留空自动推导"
+                        className="w-full rounded-lg border border-slate-200 bg-slate-50/70 px-2.5 py-1.5 font-mono text-[11px] text-slate-800 placeholder:font-sans placeholder:text-slate-400 outline-none focus:border-sky-400 focus:bg-white transition"
+                      />
+                    </div>
+                  )}
                 </div>
               </div>
             )}
           </div>
+        </main>
 
-          {/* Feedback message */}
-          {feedback && (
-            <div
-              className={`rounded-lg px-3 py-2 text-xs leading-relaxed ${
-                feedback.ok
-                  ? "bg-emerald-50 text-emerald-800 ring-1 ring-emerald-200/70"
-                  : "bg-rose-50 text-rose-700 ring-1 ring-rose-200/70"
-              }`}
-            >
-              {feedback.text}
-            </div>
-          )}
+        {/* Clean Footer Action Bar */}
+        <footer className="flex shrink-0 items-center justify-between gap-3 border-t border-slate-100/90 bg-white/85 px-5 py-3.5 backdrop-blur-md">
+          <div className="min-w-0 flex-1">
+            {feedback && (
+              <div
+                title={feedback.text}
+                className={`inline-flex max-w-full items-center gap-1.5 text-[11.5px] font-medium ${
+                  feedback.ok ? "text-emerald-700" : "text-rose-600"
+                }`}
+              >
+                {feedback.ok ? (
+                  <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                ) : (
+                  <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+                )}
+                <span className="truncate">{feedback.text}</span>
+              </div>
+            )}
+          </div>
 
-          {/* Action Buttons */}
-          <div className="flex items-center justify-end gap-2 pt-1">
+          <div className="flex shrink-0 items-center gap-2">
             <button
               type="button"
               disabled={testing || !hasPendingCredentials}
               onClick={() => void handleTest()}
-              className="rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50 transition"
+              className="rounded-xl border border-slate-200/90 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-45 transition"
             >
               {testing ? "检测中..." : "测试连接"}
             </button>
@@ -564,61 +851,13 @@ export function SettingsPage() {
               type="button"
               disabled={saving || !hasPendingCredentials}
               onClick={() => void handleSave(true)}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-4 py-2 text-xs font-medium text-white shadow-xs hover:bg-slate-800 disabled:cursor-not-allowed disabled:bg-slate-300 transition"
+              className="inline-flex items-center gap-1.5 rounded-xl bg-slate-900 px-4 py-2 text-xs font-medium text-white shadow-xs hover:bg-slate-800 disabled:cursor-not-allowed disabled:bg-slate-300 transition"
             >
               <Sparkles className="h-3.5 w-3.5 text-sky-400" />
               {saving ? "保存中..." : "保存并启用"}
             </button>
           </div>
-        </section>
-
-        {/* Minimal 3-Step Usage Guide */}
-        <section className="rounded-2xl border border-slate-200/80 bg-white/80 p-4">
-          <h2 className="mb-2.5 text-xs font-semibold tracking-wide text-slate-700">
-            使用说明
-          </h2>
-          <ol className="space-y-2 text-xs text-slate-600">
-            <li className="flex items-start gap-2.5">
-              <span className="flex h-4.5 w-4.5 shrink-0 items-center justify-center rounded-full bg-slate-900 text-[10px] font-semibold text-white">
-                1
-              </span>
-              <span className="leading-relaxed">
-                填入阿里云百炼 <code className="rounded bg-slate-100 px-1 py-0.5 text-[11px] text-slate-800">Workspace ID</code> 与 <code className="rounded bg-slate-100 px-1 py-0.5 text-[11px] text-slate-800">API Key</code>，点击「保存并启用」。
-              </span>
-            </li>
-            <li className="flex items-start gap-2.5">
-              <span className="flex h-4.5 w-4.5 shrink-0 items-center justify-center rounded-full bg-slate-900 text-[10px] font-semibold text-white">
-                2
-              </span>
-              <span className="leading-relaxed">
-                直接关闭本窗口即可，程序会自动收起到右下角系统托盘静默待命（点击托盘图标可随时重开设置）。
-              </span>
-            </li>
-            <li className="flex items-start gap-2.5">
-              <span className="flex h-4.5 w-4.5 shrink-0 items-center justify-center rounded-full bg-slate-900 text-[10px] font-semibold text-white">
-                3
-              </span>
-              <span className="leading-relaxed">
-                在任意输入框中短按{" "}
-                <kbd className="rounded border border-slate-200 bg-slate-100 px-1.5 py-0.5 font-mono text-[11px] text-slate-800">
-                  {currentHotkeyLabel}
-                </kbd>{" "}
-                松开进入语音模式，右下角浮现麦克风圆圈并随声音扩散波纹；说完按{" "}
-                <kbd className="rounded border border-slate-200 bg-slate-100 px-1.5 py-0.5 font-mono text-[11px] text-slate-800">
-                  Enter
-                </kbd>{" "}
-                润色并自动上屏，按{" "}
-                <kbd className="rounded border border-slate-200 bg-slate-100 px-1.5 py-0.5 font-mono text-[11px] text-slate-800">
-                  Esc
-                </kbd>{" "}
-                取消。
-              </span>
-            </li>
-          </ol>
-          <p className="mt-2.5 border-t border-slate-100 pt-2 text-[11px] text-slate-400">
-            防冲突保护：语音中切换窗口会自动停止并转存剪贴板；若目标输入框无法自动粘贴，也会自动复制到剪贴板并轻提示。
-          </p>
-        </section>
+        </footer>
       </div>
     </div>
   );
