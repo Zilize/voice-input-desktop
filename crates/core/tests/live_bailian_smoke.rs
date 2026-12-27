@@ -92,8 +92,11 @@ async fn live_bailian_asr_websocket_and_qwen_polish_smoke() {
     stream_handle.await.unwrap().expect("WAV 模拟器推流应无错误");
     assert!(frames_sent > 0, "至少应推送 1 帧 PCM 音频");
 
-    let transcript = session.finish().await.expect("结束百炼流式会话应成功");
-    println!("[live-smoke] ASR sent {frames_sent} frames, transcript = {transcript:?}");
+    let asr_res = session.finish().await.expect("结束百炼流式会话应成功");
+    println!(
+        "[live-smoke] ASR sent {frames_sent} frames, transcript = {:?}, usage = {:?}",
+        asr_res.text, asr_res.usage
+    );
 
     // 2. Real Qwen written-expression polishing contract check
     let polisher = OpenAiCompatiblePolisher::new(OpenAiPolishConfig::new(
@@ -109,8 +112,12 @@ async fn live_bailian_asr_websocket_and_qwen_polish_smoke() {
         .expect("百炼 Qwen 接口连通性校验应成功");
 
     let spoken = "嗯那个明天下午三点，不对四点，我们在三楼会议室讨论一下 tauri 和 api key 的接入方案";
-    let polished = polisher.polish(spoken).await.expect("Qwen 润色请求应成功");
-    println!("[live-smoke] Polished output = {polished:?}");
+    let polish_res = polisher.polish(spoken).await.expect("Qwen 润色请求应成功");
+    let polished = polish_res.text;
+    println!(
+        "[live-smoke] Polished output = {polished:?}, usage = {:?}",
+        polish_res.usage
+    );
 
     assert!(!polished.trim().is_empty(), "润色结果不应为空");
     assert!(

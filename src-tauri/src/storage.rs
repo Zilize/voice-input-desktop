@@ -22,6 +22,14 @@ pub fn config_file_path() -> PathBuf {
     }
 }
 
+pub fn audit_file_path() -> PathBuf {
+    if let Some(dirs) = ProjectDirs::from("com", "voiceinput", "VoiceInput") {
+        dirs.config_dir().join("token_audit.jsonl")
+    } else {
+        PathBuf::from("voice-input-token-audit.jsonl")
+    }
+}
+
 pub fn load_config() -> AppConfig {
     load_config_from_path(&config_file_path())
 }

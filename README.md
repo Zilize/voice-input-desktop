@@ -17,6 +17,10 @@
 - **双服务商单 Key 全链路**：
   - **阿里云百炼**：直接配置 Base URL（支持北京 / 新加坡标准域名或业务空间专属域名，无需 Workspace ID），自动推导流式 WebSocket ASR（默认 `qwen-audio-3.1-asr-flash-message`，兼容 `fun-asr-realtime` / `paraformer-realtime-v2`）与 Qwen 润色；
   - **OpenRouter**：单 Key 统一调用 `/audio/transcriptions`（默认 `openai/gpt-4o-mini-transcribe`）与 `/chat/completions`（默认 `openai/gpt-4o-mini`），润色超时自动降级保留原文。
+- **BYOK 精确 Token 审计（设置页内置）**：
+  - 所有 Token 数（输入 / 输出 / 缓存命中 / 音频 / 推理细分）、音频计费时长与 USD 精确费用均直接提取自上游 API 返回的真实账单字段（不作估算），并保留上游 `Request ID` 与 `Session ID` 供 1:1 核账；
+  - 本地以防崩溃 JSONL（`token_audit.jsonl`）仅持久化计量元数据，**绝不落盘用户语音转写正文**；
+  - 设置页内置「Token 审计」视图：支持按时间范围（今日 / 7 天 / 30 天 / 全部）、服务商、是否包含连接测试筛选，按模型与阶段汇总并支持点击模型下钻、OpenRouter Key 实时账单额度核对（`GET /api/v1/key`）、CSV（UTF-8 BOM）/ JSON 导出与两步确认清空。
 - **双模音频输入（无实体麦可完整闭环测试）**：Rust 层抽象 `AudioSource`，支持 **WASAPI 真实麦克风** 与 **本地 `.wav` 1x 实时帧率模拟流式音频**（仓库内置 `samples/demo_speech_16k_mono.wav`）。
 
 ---
@@ -25,7 +29,7 @@
 
 ```text
 voice-input/
-├── crates/core/          # 跨平台核心引擎（配置、双模音频、百炼 ASR/润色、状态机与单元测试）
+├── crates/core/          # 跨平台核心引擎（配置、双模音频、百炼/OpenRouter ASR/润色、Token 审计账本、状态机与单元测试）
 ├── src-tauri/            # Tauri v2 桌面壳、托盘、Windows DPAPI 加密与 Win32 原生层
 ├── src/                  # React + TypeScript + Tailwind 前端（#/settings 与 #/orb）
 ├── samples/              # 默认 16kHz 单声道模拟测试音频

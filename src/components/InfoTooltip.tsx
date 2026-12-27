@@ -109,7 +109,7 @@ export function InfoTooltip({
                 ? { top: `${coords.top}px`, left: `${coords.left}px`, opacity: 1 }
                 : { top: "-9999px", left: "-9999px", opacity: 0 }
             }
-            className={`pointer-events-none fixed z-[9999] ${widthClass} rounded-xl border border-white/10 bg-slate-900/95 px-3.5 py-2.5 text-[11.5px] leading-relaxed font-normal text-slate-100 shadow-[0_14px_34px_-8px_rgba(15,23,42,0.55)] backdrop-blur-md transition-opacity duration-100`}
+            className={`pointer-events-none fixed z-[9999] ${widthClass} rounded-xl border border-slate-700/80 bg-slate-900 px-3.5 py-2.5 text-[11.5px] leading-relaxed font-normal text-slate-100 shadow-[0_16px_38px_-8px_rgba(15,23,42,0.62)] transition-opacity duration-100`}
           >
             {content}
           </div>,

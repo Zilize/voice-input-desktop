@@ -1,5 +1,6 @@
 pub mod asr;
 pub mod audio;
+pub mod audit;
 pub mod config;
 pub mod injector;
 pub mod polisher;

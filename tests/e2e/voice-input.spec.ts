@@ -99,6 +99,102 @@ test("SettingsPage renders frameless custom window, hover tooltips, Bailian Base
   });
 });
 
+test("Token Audit tab provides exact per-model breakdown, drill-down, key quota reconciliation, export, and clear", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 560, height: 660 });
+  await page.goto("/#/settings");
+
+  // Configure OpenRouter and run a connection test so two probe entries are audited live.
+  await page.getByRole("button", { name: "OpenRouter" }).click();
+  await page.getByLabel("API Key", { exact: true }).fill("sk-or-v1-audit-demo-123456");
+  await page.getByRole("button", { name: "测试连接" }).click();
+  await expect(page.getByText(/OpenRouter 识别与润色参数校验通过/)).toBeVisible();
+  await page.getByRole("button", { name: "保存并启用" }).click();
+
+  // Switch to Token Audit tab.
+  await page.getByRole("tab", { name: "Token 审计" }).click();
+  await expect(page.getByTestId("token-audit-panel")).toBeVisible();
+  await expect(page.getByTestId("audit-total-tokens")).toHaveText("1,457");
+  await expect(page.getByTestId("audit-request-count")).toContainText("7 次");
+
+  // OpenRouter Key live quota reconciliation bar.
+  await expect(page.getByTestId("openrouter-key-bar")).toBeVisible();
+  await page.getByRole("button", { name: "核对额度" }).click();
+  await expect(page.getByTestId("openrouter-key-bar")).toContainText("今日 $0.0420");
+  await expect(page.getByTestId("openrouter-key-bar")).toContainText("本月 $1.25");
+  await expect(page.getByTestId("openrouter-key-bar")).toContainText("剩余 $18.75 / $20.00");
+
+  await page.screenshot({
+    path: path.join(SCREENSHOT_DIR, "05-settings-token-audit.png"),
+  });
+
+  // Excluding connection tests hides the two newly recorded probe entries.
+  await page.getByRole("button", { name: "含测试" }).click();
+  await expect(page.getByTestId("audit-request-count")).toContainText("5 次");
+  await expect(page.getByTestId("audit-total-tokens")).toHaveText("1,429");
+  await page.getByRole("button", { name: "含测试" }).click();
+  await expect(page.getByTestId("audit-request-count")).toContainText("7 次");
+
+  // Drill down into openai/gpt-4o-mini model card and inspect per-call reconciliation tooltip.
+  const gptMiniCard = page
+    .getByTestId("audit-model-card")
+    .filter({ hasText: /^.*openai\/gpt-4o-mini(?!-transcribe)/ })
+    .first();
+  await gptMiniCard.click();
+  await expect(page.getByTestId("audit-request-count")).toContainText("2 次");
+  await expect(page.getByTestId("audit-entry-row")).toHaveCount(2);
+
+  const detailBtn = page
+    .getByTestId("audit-entry-row")
+    .first()
+    .getByRole("button", { name: "查看调用对账详情" });
+  await detailBtn.hover();
+  await expect(page.getByRole("tooltip")).toBeVisible();
+  await expect(page.getByRole("tooltip")).toContainText("Request ID:");
+  await expect(page.getByRole("tooltip")).toContainText("Session:");
+  await page.waitForTimeout(130);
+  await page.screenshot({
+    path: path.join(SCREENSHOT_DIR, "06-settings-token-audit-drilldown.png"),
+  });
+  await page.mouse.move(10, 10);
+
+  // Clear model drill-down and filter by Bailian provider (no USD returned).
+  await page.getByLabel("筛选服务商").selectOption("bailian");
+  await expect(page.getByTestId("audit-exact-cost")).toHaveText("—");
+  await expect(page.getByText("上游未返 USD")).toBeVisible();
+  await page.getByLabel("筛选服务商").selectOption("all");
+
+  // Export CSV and JSON and verify exact BOM + model fields.
+  await page.getByRole("button", { name: "CSV" }).click();
+  await expect(page.getByText(/已导出 CSV/)).toBeVisible();
+  const csvExport = await page.evaluate(
+    () =>
+      (
+        window as unknown as {
+          __VOICE_INPUT_LAST_EXPORT__?: { filename: string; content: string };
+        }
+      ).__VOICE_INPUT_LAST_EXPORT__,
+  );
+  expect(csvExport?.filename).toMatch(/^voice-input-token-audit-\d{8}\.csv$/);
+  expect(csvExport?.content.startsWith("\uFEFF")).toBe(true);
+  expect(csvExport?.content).toContain("openai/gpt-4o-mini-transcribe");
+  expect(csvExport?.content).toContain("gen-1735280102-a9f3");
+
+  await page.getByRole("button", { name: "JSON" }).click();
+  await expect(page.getByText(/已导出 JSON/)).toBeVisible();
+
+  // Two-step inline clear confirmation.
+  await page.getByRole("button", { name: "清空" }).click();
+  await page.getByRole("button", { name: "取消" }).click();
+  await expect(page.getByTestId("audit-request-count")).toContainText("7 次");
+
+  await page.getByRole("button", { name: "清空" }).click();
+  await page.getByRole("button", { name: "确认清空" }).click();
+  await expect(page.getByTestId("audit-empty-state")).toBeVisible();
+  await expect(page.getByText("已清空本地审计记录")).toBeVisible();
+});
+
 test("OrbPage renders audio-reactive concentric ripples and fires fade-out-done callback once", async ({
   page,
 }) => {

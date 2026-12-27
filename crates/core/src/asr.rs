@@ -14,6 +14,8 @@ use tokio_tungstenite::tungstenite::Message;
 use uuid::Uuid;
 
 use crate::audio::TARGET_SAMPLE_RATE;
+use crate::audit::{ApiUsageMetrics, UsagePrecision};
+use crate::config::ApiProvider;
 
 /// Upper bound for buffered PCM audio in batch STT sessions (~10 min @ 16kHz 16-bit mono).
 const MAX_BUFFERED_PCM_BYTES: usize = 20 * 1024 * 1024;
@@ -36,17 +38,25 @@ pub enum AsrError {
     Closed,
 }
 
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AsrResult {
+    pub text: String,
+    pub usage: ApiUsageMetrics,
+}
+
 #[async_trait]
 pub trait AsrSession: Send + Sync {
     async fn send_audio(&mut self, pcm_16k_mono: Vec<u8>) -> Result<(), AsrError>;
-    async fn finish(self: Box<Self>) -> Result<String, AsrError>;
+    async fn finish(self: Box<Self>) -> Result<AsrResult, AsrError>;
     async fn abort(self: Box<Self>);
 }
 
 #[async_trait]
 pub trait AsrProvider: Send + Sync {
+    fn provider_kind(&self) -> ApiProvider;
+    fn model_name(&self) -> &str;
     async fn open_session(&self) -> Result<Box<dyn AsrSession>, AsrError>;
-    async fn test_connection(&self) -> Result<(), AsrError>;
+    async fn test_connection(&self) -> Result<ApiUsageMetrics, AsrError>;
 }
 
 /// Wraps raw signed 16-bit little-endian PCM bytes into a standard 44-byte RIFF/WAVE container.
@@ -159,6 +169,24 @@ struct ServerHeader {
 struct ServerPayload {
     #[serde(default)]
     output: Option<ServerOutput>,
+    #[serde(default)]
+    usage: Option<BailianUsagePayload>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct BailianUsagePayload {
+    #[serde(default)]
+    duration: Option<f64>,
+    #[serde(default)]
+    input_tokens: Option<u64>,
+    #[serde(default)]
+    output_tokens: Option<u64>,
+    #[serde(default)]
+    prompt_tokens: Option<u64>,
+    #[serde(default)]
+    completion_tokens: Option<u64>,
+    #[serde(default)]
+    total_tokens: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -189,8 +217,9 @@ type WsSink = futures_util::stream::SplitSink<
 struct BailianAsrSession {
     task_id: String,
     sink: WsSink,
-    result_rx: oneshot::Receiver<Result<String, AsrError>>,
+    result_rx: oneshot::Receiver<Result<AsrResult, AsrError>>,
     finish_timeout: Duration,
+    sent_audio_bytes: u64,
 }
 
 #[async_trait]
@@ -199,13 +228,16 @@ impl AsrSession for BailianAsrSession {
         if pcm_16k_mono.is_empty() {
             return Ok(());
         }
+        self.sent_audio_bytes = self
+            .sent_audio_bytes
+            .saturating_add(pcm_16k_mono.len() as u64);
         self.sink
             .send(Message::Binary(pcm_16k_mono.into()))
             .await
             .map_err(|e| AsrError::Connect(e.to_string()))
     }
 
-    async fn finish(mut self: Box<Self>) -> Result<String, AsrError> {
+    async fn finish(mut self: Box<Self>) -> Result<AsrResult, AsrError> {
         let finish_msg = json!({
             "header": {
                 "action": "finish-task",
@@ -229,7 +261,18 @@ impl AsrSession for BailianAsrSession {
             .map_err(|_| AsrError::Closed)?;
 
         let _ = self.sink.send(Message::Close(None)).await;
-        result
+        let mut res = result?;
+        if res.usage.request_id.is_none() {
+            res.usage.request_id = Some(self.task_id);
+        }
+        if res.usage.audio_seconds.is_none() && self.sent_audio_bytes > 0 {
+            let secs = self.sent_audio_bytes as f64 / (f64::from(TARGET_SAMPLE_RATE) * 2.0);
+            res.usage.audio_seconds = Some(secs);
+            if res.usage.precision == UsagePrecision::Unreported {
+                res.usage.precision = UsagePrecision::DurationOnly;
+            }
+        }
+        Ok(res)
     }
 
     async fn abort(mut self: Box<Self>) {
@@ -237,9 +280,32 @@ impl AsrSession for BailianAsrSession {
     }
 }
 
-#[async_trait]
-impl AsrProvider for BailianRealtimeAsr {
-    async fn open_session(&self) -> Result<Box<dyn AsrSession>, AsrError> {
+fn apply_bailian_usage(dst: &mut ApiUsageMetrics, src: &BailianUsagePayload) {
+    if let Some(d) = src.duration.filter(|v| v.is_finite() && *v >= 0.0) {
+        dst.audio_seconds = Some(d);
+    }
+    let prompt = src.prompt_tokens.or(src.input_tokens);
+    let completion = src.completion_tokens.or(src.output_tokens);
+    if let Some(p) = prompt {
+        dst.prompt_tokens = p;
+    }
+    if let Some(c) = completion {
+        dst.completion_tokens = c;
+    }
+    if let Some(t) = src.total_tokens {
+        dst.total_tokens = t;
+    } else if dst.prompt_tokens > 0 || dst.completion_tokens > 0 {
+        dst.total_tokens = dst.prompt_tokens.saturating_add(dst.completion_tokens);
+    }
+    if dst.total_tokens > 0 || dst.prompt_tokens > 0 || dst.completion_tokens > 0 {
+        dst.precision = UsagePrecision::Exact;
+    } else if dst.audio_seconds.is_some() {
+        dst.precision = UsagePrecision::DurationOnly;
+    }
+}
+
+impl BailianRealtimeAsr {
+    async fn open_bailian_session(&self) -> Result<BailianAsrSession, AsrError> {
         let mut req = self
             .cfg
             .ws_url
@@ -296,9 +362,16 @@ impl AsrProvider for BailianRealtimeAsr {
         started?;
 
         let (result_tx, result_rx) = oneshot::channel();
+        let task_id_bg = task_id.clone();
+        let model_bg = self.cfg.model.clone();
         tokio::spawn(async move {
             let mut sentences: BTreeMap<i64, String> = BTreeMap::new();
             let mut fallback_idx: i64 = 0;
+            let mut usage = ApiUsageMetrics {
+                request_id: Some(task_id_bg),
+                response_model: Some(model_bg),
+                ..Default::default()
+            };
 
             while let Some(item) = stream.next().await {
                 match item {
@@ -306,6 +379,11 @@ impl AsrProvider for BailianRealtimeAsr {
                         let Ok(evt) = serde_json::from_str::<ServerEvent>(&text) else {
                             continue;
                         };
+                        if let Some(payload_usage) =
+                            evt.payload.as_ref().and_then(|p| p.usage.as_ref())
+                        {
+                            apply_bailian_usage(&mut usage, payload_usage);
+                        }
                         match evt.header.event.as_str() {
                             "result-generated" => {
                                 if let Some(sentence) = evt
@@ -340,7 +418,10 @@ impl AsrProvider for BailianRealtimeAsr {
                                     .into_values()
                                     .collect::<Vec<_>>()
                                     .join("");
-                                let _ = result_tx.send(Ok(merged));
+                                let _ = result_tx.send(Ok(AsrResult {
+                                    text: merged,
+                                    usage,
+                                }));
                                 return;
                             }
                             "task-failed" => {
@@ -369,21 +450,46 @@ impl AsrProvider for BailianRealtimeAsr {
             }
 
             let merged = sentences.into_values().collect::<Vec<_>>().join("");
-            let _ = result_tx.send(Ok(merged));
+            let _ = result_tx.send(Ok(AsrResult {
+                text: merged,
+                usage,
+            }));
         });
 
-        Ok(Box::new(BailianAsrSession {
+        Ok(BailianAsrSession {
             task_id,
             sink,
             result_rx,
             finish_timeout: self.cfg.finish_timeout,
-        }))
+            sent_audio_bytes: 0,
+        })
+    }
+}
+
+#[async_trait]
+impl AsrProvider for BailianRealtimeAsr {
+    fn provider_kind(&self) -> ApiProvider {
+        ApiProvider::Bailian
     }
 
-    async fn test_connection(&self) -> Result<(), AsrError> {
-        let session = self.open_session().await?;
-        session.abort().await;
-        Ok(())
+    fn model_name(&self) -> &str {
+        &self.cfg.model
+    }
+
+    async fn open_session(&self) -> Result<Box<dyn AsrSession>, AsrError> {
+        Ok(Box::new(self.open_bailian_session().await?))
+    }
+
+    async fn test_connection(&self) -> Result<ApiUsageMetrics, AsrError> {
+        let session = self.open_bailian_session().await?;
+        let task_id = session.task_id.clone();
+        Box::new(session).abort().await;
+        Ok(ApiUsageMetrics {
+            request_id: Some(task_id),
+            response_model: Some(self.cfg.model.clone()),
+            precision: UsagePrecision::Unreported,
+            ..Default::default()
+        })
     }
 }
 
@@ -419,7 +525,65 @@ pub struct OpenRouterSttAsr {
 #[derive(Debug, Deserialize)]
 struct OpenRouterSttResponse {
     #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
     text: String,
+    #[serde(default)]
+    duration: Option<f64>,
+    #[serde(default)]
+    usage: Option<OpenRouterSttUsage>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenRouterSttUsage {
+    #[serde(default)]
+    prompt_tokens: Option<u64>,
+    #[serde(default)]
+    completion_tokens: Option<u64>,
+    #[serde(default)]
+    input_tokens: Option<u64>,
+    #[serde(default)]
+    output_tokens: Option<u64>,
+    #[serde(default)]
+    total_tokens: Option<u64>,
+    #[serde(default)]
+    input_token_details: Option<OpenRouterSttInputTokenDetails>,
+    #[serde(default)]
+    prompt_tokens_details: Option<OpenRouterSttPromptTokenDetails>,
+    #[serde(default)]
+    seconds: Option<f64>,
+    #[serde(default)]
+    duration: Option<f64>,
+    #[serde(default)]
+    cost: Option<f64>,
+    #[serde(default)]
+    cost_details: Option<OpenRouterSttCostDetails>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenRouterSttInputTokenDetails {
+    #[serde(default)]
+    audio_tokens: Option<u64>,
+    #[serde(default)]
+    cached_tokens: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenRouterSttPromptTokenDetails {
+    #[serde(default)]
+    audio_tokens: Option<u64>,
+    #[serde(default)]
+    cached_tokens: Option<u64>,
+    #[serde(default)]
+    cache_write_tokens: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenRouterSttCostDetails {
+    #[serde(default)]
+    upstream_inference_cost: Option<f64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -444,8 +608,9 @@ impl OpenRouterSttAsr {
         Ok(Self { cfg, client })
     }
 
-    async fn transcribe_pcm(&self, pcm_16k_mono: &[u8]) -> Result<String, AsrError> {
+    async fn transcribe_pcm(&self, pcm_16k_mono: &[u8]) -> Result<AsrResult, AsrError> {
         let wav_bytes = encode_pcm16_to_wav(pcm_16k_mono, TARGET_SAMPLE_RATE, 1);
+        let measured_secs = pcm_16k_mono.len() as f64 / (f64::from(TARGET_SAMPLE_RATE) * 2.0);
         let b64_audio = base64::engine::general_purpose::STANDARD.encode(wav_bytes);
 
         let payload = json!({
@@ -474,6 +639,13 @@ impl OpenRouterSttAsr {
             })?;
 
         let status = resp.status();
+        let header_req_id = resp
+            .headers()
+            .get("x-request-id")
+            .or_else(|| resp.headers().get("x-openrouter-id"))
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         let body = resp
             .text()
             .await
@@ -494,7 +666,71 @@ impl OpenRouterSttAsr {
 
         let parsed: OpenRouterSttResponse =
             serde_json::from_str(&body).map_err(|e| AsrError::Protocol(e.to_string()))?;
-        Ok(parsed.text.trim().to_string())
+
+        let mut usage = ApiUsageMetrics {
+            request_id: parsed.id.or(header_req_id),
+            response_model: parsed.model.or_else(|| Some(self.cfg.model.clone())),
+            audio_seconds: parsed
+                .duration
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .or(if measured_secs > 0.0 {
+                    Some(measured_secs)
+                } else {
+                    None
+                }),
+            ..Default::default()
+        };
+
+        if let Some(u) = parsed.usage {
+            usage.prompt_tokens = u.prompt_tokens.or(u.input_tokens).unwrap_or(0);
+            usage.completion_tokens = u.completion_tokens.or(u.output_tokens).unwrap_or(0);
+            usage.total_tokens = u
+                .total_tokens
+                .unwrap_or_else(|| usage.prompt_tokens.saturating_add(usage.completion_tokens));
+            if let Some(d) = u.prompt_tokens_details {
+                usage.cached_tokens = d.cached_tokens.unwrap_or(0);
+                usage.cache_write_tokens = d.cache_write_tokens.unwrap_or(0);
+                usage.audio_tokens = d.audio_tokens.unwrap_or(0);
+            }
+            if let Some(d) = u.input_token_details {
+                if usage.audio_tokens == 0 {
+                    usage.audio_tokens = d.audio_tokens.unwrap_or(0);
+                }
+                if usage.cached_tokens == 0 {
+                    usage.cached_tokens = d.cached_tokens.unwrap_or(0);
+                }
+            }
+            if let Some(sec) = u
+                .seconds
+                .or(u.duration)
+                .filter(|v| v.is_finite() && *v >= 0.0)
+            {
+                usage.audio_seconds = Some(sec);
+            }
+            usage.cost_usd = u.cost.filter(|v| v.is_finite() && *v >= 0.0);
+            usage.upstream_cost_usd = u
+                .cost_details
+                .and_then(|d| d.upstream_inference_cost)
+                .filter(|v| v.is_finite() && *v >= 0.0);
+        }
+
+        usage.precision = if usage.cost_usd.is_some()
+            || usage.total_tokens > 0
+            || usage.prompt_tokens > 0
+            || usage.completion_tokens > 0
+            || usage.audio_tokens > 0
+        {
+            UsagePrecision::Exact
+        } else if usage.audio_seconds.is_some() {
+            UsagePrecision::DurationOnly
+        } else {
+            UsagePrecision::Unreported
+        };
+
+        Ok(AsrResult {
+            text: parsed.text.trim().to_string(),
+            usage,
+        })
     }
 }
 
@@ -518,9 +754,9 @@ impl AsrSession for OpenRouterSttSession {
         Ok(())
     }
 
-    async fn finish(self: Box<Self>) -> Result<String, AsrError> {
+    async fn finish(self: Box<Self>) -> Result<AsrResult, AsrError> {
         if self.pcm_buffer.is_empty() {
-            return Ok(String::new());
+            return Ok(AsrResult::default());
         }
         self.provider.transcribe_pcm(&self.pcm_buffer).await
     }
@@ -532,6 +768,14 @@ impl AsrSession for OpenRouterSttSession {
 
 #[async_trait]
 impl AsrProvider for OpenRouterSttAsr {
+    fn provider_kind(&self) -> ApiProvider {
+        ApiProvider::OpenRouter
+    }
+
+    fn model_name(&self) -> &str {
+        &self.cfg.model
+    }
+
     async fn open_session(&self) -> Result<Box<dyn AsrSession>, AsrError> {
         Ok(Box::new(OpenRouterSttSession {
             provider: self.clone(),
@@ -539,11 +783,11 @@ impl AsrProvider for OpenRouterSttAsr {
         }))
     }
 
-    async fn test_connection(&self) -> Result<(), AsrError> {
+    async fn test_connection(&self) -> Result<ApiUsageMetrics, AsrError> {
         // 0.25s silent 16kHz 16-bit mono PCM (~8 KB) validates endpoint, key, and STT model.
         let probe_pcm = vec![0u8; (TARGET_SAMPLE_RATE as usize / 4) * 2];
-        let _ = self.transcribe_pcm(&probe_pcm).await?;
-        Ok(())
+        let res = self.transcribe_pcm(&probe_pcm).await?;
+        Ok(res.usage)
     }
 }
 
@@ -646,7 +890,10 @@ mod tests {
             .unwrap();
 
             tx.send(Message::Text(
-                json!({ "header": { "event": "task-finished", "task_id": tid } })
+                json!({
+                    "header": { "event": "task-finished", "task_id": tid },
+                    "payload": { "usage": { "duration": 2.4 } }
+                })
                     .to_string()
                     .into(),
             ))
@@ -662,10 +909,13 @@ mod tests {
 
         let mut session = provider.open_session().await.unwrap();
         session.send_audio(vec![0u8; 3200]).await.unwrap();
-        let text = session.finish().await.unwrap();
+        let res = session.finish().await.unwrap();
         server.await.unwrap();
 
-        assert_eq!(text, "明天下午三点开会，不对改成四点。");
+        assert_eq!(res.text, "明天下午三点开会，不对改成四点。");
+        assert_eq!(res.usage.precision, UsagePrecision::DurationOnly);
+        assert!((res.usage.audio_seconds.unwrap() - 2.4).abs() < 1e-6);
+        assert!(res.usage.request_id.is_some());
     }
 
     #[tokio::test]
@@ -805,7 +1055,7 @@ mod tests {
             assert_eq!(reader.spec().sample_rate, TARGET_SAMPLE_RATE);
             assert_eq!(reader.len(), 1600);
 
-            let resp_body = r#"{"text":"你好，这是 OpenRouter 语音转文字测试。"}"#;
+            let resp_body = r#"{"id":"gen-stt-001","model":"openai/gpt-4o-mini-transcribe","text":"你好，这是 OpenRouter 语音转文字测试。","usage":{"input_tokens":48,"output_tokens":18,"total_tokens":66,"input_token_details":{"audio_tokens":40},"seconds":2.5,"cost":0.00018,"cost_details":{"upstream_inference_cost":0.00017}}}"#;
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 resp_body.len(),
@@ -823,10 +1073,19 @@ mod tests {
 
         let mut session = provider.open_session().await.unwrap();
         session.send_audio(vec![0u8; 3200]).await.unwrap();
-        let text = session.finish().await.unwrap();
+        let res = session.finish().await.unwrap();
         server.await.unwrap();
 
-        assert_eq!(text, "你好，这是 OpenRouter 语音转文字测试。");
+        assert_eq!(res.text, "你好，这是 OpenRouter 语音转文字测试。");
+        assert_eq!(res.usage.precision, UsagePrecision::Exact);
+        assert_eq!(res.usage.request_id.as_deref(), Some("gen-stt-001"));
+        assert_eq!(res.usage.prompt_tokens, 48);
+        assert_eq!(res.usage.completion_tokens, 18);
+        assert_eq!(res.usage.total_tokens, 66);
+        assert_eq!(res.usage.audio_tokens, 40);
+        assert!((res.usage.audio_seconds.unwrap() - 2.5).abs() < 1e-6);
+        assert!((res.usage.cost_usd.unwrap() - 0.00018).abs() < 1e-9);
+        assert!((res.usage.upstream_cost_usd.unwrap() - 0.00017).abs() < 1e-9);
     }
 
     #[tokio::test]
@@ -838,7 +1097,7 @@ mod tests {
         ))
         .unwrap();
         let empty_sess = provider_empty.open_session().await.unwrap();
-        assert_eq!(empty_sess.finish().await.unwrap(), "");
+        assert_eq!(empty_sess.finish().await.unwrap().text, "");
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();

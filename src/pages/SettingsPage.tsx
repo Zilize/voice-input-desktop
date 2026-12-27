@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import {
   AlertCircle,
+  BarChart3,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
@@ -10,10 +11,12 @@ import {
   Mic,
   Minus,
   Play,
+  SlidersHorizontal,
   Sparkles,
   X,
 } from "lucide-react";
 import { InfoTooltip } from "../components/InfoTooltip";
+import { TokenAuditPanel } from "../components/TokenAuditPanel";
 import {
   BAILIAN_SINGAPORE_BASE_URL,
   DEFAULT_BAILIAN_BASE_URL,
@@ -74,6 +77,7 @@ const POLISH_PRESETS: Record<ApiProvider, string[]> = {
 export function SettingsPage() {
   const [config, setConfig] = useState<PublicConfigView | null>(null);
   const [devices, setDevices] = useState<string[]>([]);
+  const [activeTab, setActiveTab] = useState<"config" | "audit">("config");
 
   // Form state
   const [provider, setProvider] = useState<ApiProvider>("bailian");
@@ -275,7 +279,7 @@ export function SettingsPage() {
         className={`flex flex-col overflow-hidden rounded-[20px] border border-slate-200/90 bg-gradient-to-b from-white via-white to-slate-50/95 text-slate-900 shadow-[0_22px_48px_-14px_rgba(15,23,42,0.24),0_4px_14px_-2px_rgba(15,23,42,0.08)] ring-1 ring-white/80 ${
           native
             ? "h-full w-full"
-            : "w-full max-w-[476px] h-[566px] max-h-full"
+            : "w-full max-w-[496px] h-[596px] max-h-full"
         }`}
       >
         {/* Custom Draggable Titlebar */}
@@ -414,6 +418,46 @@ export function SettingsPage() {
           </div>
         </header>
 
+        {/* Quiet Dual-Tab Bar */}
+        <nav
+          role="tablist"
+          aria-label="设置分区"
+          className="flex shrink-0 items-center gap-1 border-b border-slate-100/90 bg-white/70 px-5 pt-2 pb-2"
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === "config"}
+            onClick={() => setActiveTab("config")}
+            className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1 text-xs font-medium transition ${
+              activeTab === "config"
+                ? "bg-slate-900 text-white shadow-xs"
+                : "text-slate-500 hover:bg-slate-100/90 hover:text-slate-800"
+            }`}
+          >
+            <SlidersHorizontal className="h-3 w-3" />
+            基础配置
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === "audit"}
+            onClick={() => setActiveTab("audit")}
+            className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1 text-xs font-medium transition ${
+              activeTab === "audit"
+                ? "bg-slate-900 text-white shadow-xs"
+                : "text-slate-500 hover:bg-slate-100/90 hover:text-slate-800"
+            }`}
+          >
+            <BarChart3 className="h-3 w-3" />
+            Token 审计
+          </button>
+        </nav>
+
+        {activeTab === "audit" ? (
+          <TokenAuditPanel config={config} />
+        ) : (
+          <>
         {/* Quiet, Focused Form Body */}
         <main className="frameless-scroll flex-1 overflow-y-auto px-5 py-4 space-y-4">
           {/* Provider Segmented Switch */}
@@ -858,6 +902,8 @@ export function SettingsPage() {
             </button>
           </div>
         </footer>
+          </>
+        )}
       </div>
     </div>
   );

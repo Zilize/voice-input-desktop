@@ -5,11 +5,15 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, watch, Mutex};
 use tracing::{info, warn};
+use uuid::Uuid;
 
-use crate::asr::{AsrProvider, AsrSession};
+use crate::asr::{AsrProvider, AsrResult, AsrSession};
 use crate::audio::{AudioFrame, AudioSource};
+use crate::audit::{
+    ApiUsageMetrics, AuditStage, AuditStatus, AuditTrigger, TokenAuditEntry,
+};
 use crate::injector::{InjectOutcome, TextInjector, WindowHandle};
-use crate::polisher::TextPolisher;
+use crate::polisher::{PolishResult, TextPolisher};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -52,6 +56,9 @@ pub struct RuntimeDeps {
 }
 
 struct ActiveSession {
+    session_id: String,
+    asr_provider_kind: crate::config::ApiProvider,
+    asr_model: String,
     target_hwnd: WindowHandle,
     stop_audio_tx: watch::Sender<bool>,
     audio_task: tokio::task::JoinHandle<()>,
@@ -69,6 +76,7 @@ pub struct SessionCoordinator {
     ui_tx: mpsc::UnboundedSender<OrbUiEvent>,
     on_state_change: Arc<dyn Fn(SessionState) + Send + Sync>,
     on_record: Arc<dyn Fn(TranscriptRecord) + Send + Sync>,
+    on_audit: Arc<dyn Fn(TokenAuditEntry) + Send + Sync>,
 }
 
 impl SessionCoordinator {
@@ -76,6 +84,15 @@ impl SessionCoordinator {
         ui_tx: mpsc::UnboundedSender<OrbUiEvent>,
         on_state_change: Arc<dyn Fn(SessionState) + Send + Sync>,
         on_record: Arc<dyn Fn(TranscriptRecord) + Send + Sync>,
+    ) -> Arc<Self> {
+        Self::new_with_audit(ui_tx, on_state_change, on_record, Arc::new(|_| {}))
+    }
+
+    pub fn new_with_audit(
+        ui_tx: mpsc::UnboundedSender<OrbUiEvent>,
+        on_state_change: Arc<dyn Fn(SessionState) + Send + Sync>,
+        on_record: Arc<dyn Fn(TranscriptRecord) + Send + Sync>,
+        on_audit: Arc<dyn Fn(TokenAuditEntry) + Send + Sync>,
     ) -> Arc<Self> {
         Arc::new(Self {
             state: Arc::new(Mutex::new(SessionState::Unconfigured)),
@@ -87,6 +104,7 @@ impl SessionCoordinator {
             ui_tx,
             on_state_change,
             on_record,
+            on_audit,
         })
     }
 
@@ -217,10 +235,25 @@ impl SessionCoordinator {
         let _ = self.ui_tx.send(OrbUiEvent::Show);
         let _ = self.ui_tx.send(OrbUiEvent::Listening);
 
+        let session_id = Uuid::new_v4().to_string();
+        let asr_provider_kind = deps_snapshot.asr_provider.provider_kind();
+        let asr_model = deps_snapshot.asr_provider.model_name().to_string();
+        let open_started = Instant::now();
         let asr_session = match deps_snapshot.asr_provider.open_session().await {
             Ok(s) => s,
             Err(err) => {
-                warn!("打开百炼流式 ASR 失败: {err}");
+                warn!("打开流式 ASR 失败: {err}");
+                (self.on_audit)(TokenAuditEntry::from_call(
+                    session_id,
+                    asr_provider_kind,
+                    asr_model,
+                    AuditStage::Asr,
+                    AuditTrigger::VoiceInput,
+                    AuditStatus::Error,
+                    open_started.elapsed().as_millis() as u64,
+                    ApiUsageMetrics::default(),
+                    Some(err.to_string()),
+                ));
                 let _ = self.ui_tx.send(OrbUiEvent::Error {
                     message: format!("连接识别服务失败：{err}"),
                 });
@@ -291,6 +324,9 @@ impl SessionCoordinator {
         });
 
         *self.active.lock().await = Some(ActiveSession {
+            session_id,
+            asr_provider_kind,
+            asr_model,
             target_hwnd,
             stop_audio_tx: stop_tx,
             audio_task: pump_task,
@@ -314,11 +350,36 @@ impl SessionCoordinator {
 
         let _ = self.ui_tx.send(OrbUiEvent::Polishing);
 
+        let asr_started = Instant::now();
         let raw_text = match sess.asr_session.take() {
             Some(asr) => match asr.finish().await {
-                Ok(t) => t.trim().to_string(),
+                Ok(AsrResult { text, usage }) => {
+                    (self.on_audit)(TokenAuditEntry::from_call(
+                        sess.session_id.clone(),
+                        sess.asr_provider_kind,
+                        sess.asr_model.clone(),
+                        AuditStage::Asr,
+                        AuditTrigger::VoiceInput,
+                        AuditStatus::Success,
+                        asr_started.elapsed().as_millis() as u64,
+                        usage,
+                        None,
+                    ));
+                    text.trim().to_string()
+                }
                 Err(err) => {
-                    warn!("等待百炼 ASR 终稿失败: {err}");
+                    warn!("等待 ASR 终稿失败: {err}");
+                    (self.on_audit)(TokenAuditEntry::from_call(
+                        sess.session_id.clone(),
+                        sess.asr_provider_kind,
+                        sess.asr_model.clone(),
+                        AuditStage::Asr,
+                        AuditTrigger::VoiceInput,
+                        AuditStatus::Error,
+                        asr_started.elapsed().as_millis() as u64,
+                        ApiUsageMetrics::default(),
+                        Some(err.to_string()),
+                    ));
                     self.emit_feedback_and_reset(OrbUiEvent::Error {
                         message: format!("识别失败：{err}"),
                     })
@@ -347,11 +408,40 @@ impl SessionCoordinator {
 
         self.set_state(SessionState::Polishing).await;
         // Graceful fallback to raw ASR output if polishing times out or fails.
+        let polish_started = Instant::now();
         let polished_text = match polisher.polish(&raw_text).await {
-            Ok(p) if !p.trim().is_empty() => p.trim().to_string(),
-            Ok(_) => raw_text.clone(),
+            Ok(PolishResult { text, usage }) => {
+                (self.on_audit)(TokenAuditEntry::from_call(
+                    sess.session_id.clone(),
+                    polisher.provider_kind(),
+                    polisher.model_name().to_string(),
+                    AuditStage::Polish,
+                    AuditTrigger::VoiceInput,
+                    AuditStatus::Success,
+                    polish_started.elapsed().as_millis() as u64,
+                    usage,
+                    None,
+                ));
+                let trimmed = text.trim();
+                if trimmed.is_empty() {
+                    raw_text.clone()
+                } else {
+                    trimmed.to_string()
+                }
+            }
             Err(err) => {
                 warn!("书面语润色降级为 ASR 原文: {err}");
+                (self.on_audit)(TokenAuditEntry::from_call(
+                    sess.session_id.clone(),
+                    polisher.provider_kind(),
+                    polisher.model_name().to_string(),
+                    AuditStage::Polish,
+                    AuditTrigger::VoiceInput,
+                    AuditStatus::Error,
+                    polish_started.elapsed().as_millis() as u64,
+                    ApiUsageMetrics::default(),
+                    Some(err.to_string()),
+                ));
                 raw_text.clone()
             }
         };
@@ -451,8 +541,19 @@ mod tests {
         async fn send_audio(&mut self, _pcm: Vec<u8>) -> Result<(), AsrError> {
             Ok(())
         }
-        async fn finish(self: Box<Self>) -> Result<String, AsrError> {
-            Ok(self.output)
+        async fn finish(self: Box<Self>) -> Result<AsrResult, AsrError> {
+            Ok(AsrResult {
+                text: self.output,
+                usage: ApiUsageMetrics {
+                    prompt_tokens: 80,
+                    completion_tokens: 20,
+                    total_tokens: 100,
+                    audio_seconds: Some(3.5),
+                    cost_usd: Some(0.00025),
+                    precision: crate::audit::UsagePrecision::Exact,
+                    ..Default::default()
+                },
+            })
         }
         async fn abort(self: Box<Self>) {}
     }
@@ -463,13 +564,19 @@ mod tests {
 
     #[async_trait]
     impl AsrProvider for FakeAsrProvider {
+        fn provider_kind(&self) -> crate::config::ApiProvider {
+            crate::config::ApiProvider::OpenRouter
+        }
+        fn model_name(&self) -> &str {
+            "openai/gpt-4o-mini-transcribe"
+        }
         async fn open_session(&self) -> Result<Box<dyn AsrSession>, AsrError> {
             Ok(Box::new(FakeAsrSession {
                 output: self.output.clone(),
             }))
         }
-        async fn test_connection(&self) -> Result<(), AsrError> {
-            Ok(())
+        async fn test_connection(&self) -> Result<ApiUsageMetrics, AsrError> {
+            Ok(ApiUsageMetrics::default())
         }
     }
 
@@ -479,13 +586,27 @@ mod tests {
 
     #[async_trait]
     impl TextPolisher for FakePolisher {
-        async fn polish(&self, _raw: &str) -> Result<String, PolishError> {
-            self.result
-                .clone()
-                .map_err(PolishError::Http)
+        fn provider_kind(&self) -> crate::config::ApiProvider {
+            crate::config::ApiProvider::OpenRouter
         }
-        async fn test_connection(&self) -> Result<(), PolishError> {
-            Ok(())
+        fn model_name(&self) -> &str {
+            "openai/gpt-4o-mini"
+        }
+        async fn polish(&self, _raw: &str) -> Result<PolishResult, PolishError> {
+            self.result.clone().map_err(PolishError::Http).map(|text| PolishResult {
+                text,
+                usage: ApiUsageMetrics {
+                    prompt_tokens: 200,
+                    completion_tokens: 30,
+                    total_tokens: 230,
+                    cost_usd: Some(0.00005),
+                    precision: crate::audit::UsagePrecision::Exact,
+                    ..Default::default()
+                },
+            })
+        }
+        async fn test_connection(&self) -> Result<ApiUsageMetrics, PolishError> {
+            Ok(ApiUsageMetrics::default())
         }
     }
 
@@ -694,13 +815,19 @@ mod tests {
 
     #[async_trait]
     impl AsrProvider for FailingAsrProvider {
+        fn provider_kind(&self) -> crate::config::ApiProvider {
+            crate::config::ApiProvider::Bailian
+        }
+        fn model_name(&self) -> &str {
+            "qwen-audio-3.1-asr-flash-message"
+        }
         async fn open_session(&self) -> Result<Box<dyn AsrSession>, AsrError> {
             Err(AsrError::TaskFailed {
                 code: "InvalidApiKey".into(),
                 message: "401 Unauthorized".into(),
             })
         }
-        async fn test_connection(&self) -> Result<(), AsrError> {
+        async fn test_connection(&self) -> Result<ApiUsageMetrics, AsrError> {
             Err(AsrError::Connect("401".into()))
         }
     }
@@ -969,5 +1096,57 @@ mod tests {
             }
         }
         assert!(saw_fallback);
+    }
+
+    #[tokio::test]
+    async fn voice_session_emits_linked_asr_and_polish_audit_entries() {
+        let (ui_tx, _ui_rx) = mpsc::unbounded_channel();
+        let audited = Arc::new(std::sync::Mutex::new(Vec::<TokenAuditEntry>::new()));
+        let audited_cb = Arc::clone(&audited);
+
+        let coord = SessionCoordinator::new_with_audit(
+            ui_tx,
+            Arc::new(|_| {}),
+            Arc::new(|_| {}),
+            Arc::new(move |entry| {
+                audited_cb.lock().unwrap().push(entry);
+            }),
+        );
+
+        coord
+            .configure(
+                Some(RuntimeDeps {
+                    audio_source: Arc::new(FakeAudio {
+                        frames: vec![speech_frame(0.7)],
+                    }),
+                    asr_provider: Arc::new(FakeAsrProvider {
+                        output: "测试精确审计".into(),
+                    }),
+                    polisher: Arc::new(FakePolisher {
+                        result: Ok("测试精确审计。".into()),
+                    }),
+                    injector: Arc::new(RecordingInjector {
+                        injected: Arc::new(Mutex::new(Vec::new())),
+                        copied: Arc::new(Mutex::new(Vec::new())),
+                        outcome: InjectOutcome::Injected,
+                    }),
+                    silence_timeout: Duration::from_secs(20),
+                }),
+                true,
+            )
+            .await;
+
+        coord.on_activate_hotkey(WindowHandle(99)).await;
+        coord.on_confirm_enter().await;
+
+        let entries = audited.lock().unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].stage, AuditStage::Asr);
+        assert_eq!(entries[0].model, "openai/gpt-4o-mini-transcribe");
+        assert_eq!(entries[0].total_tokens, 100);
+        assert_eq!(entries[1].stage, AuditStage::Polish);
+        assert_eq!(entries[1].model, "openai/gpt-4o-mini");
+        assert_eq!(entries[1].total_tokens, 230);
+        assert_eq!(entries[0].session_id, entries[1].session_id);
     }
 }

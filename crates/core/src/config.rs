@@ -234,6 +234,21 @@ impl AppConfig {
         Some(format!("{trimmed}/audio/transcriptions"))
     }
 
+    /// Derives the OpenRouter API key usage/quota inspection endpoint: `GET {base_url}/key`.
+    pub fn openrouter_key_url(&self) -> Option<String> {
+        let base_raw = self.effective_base_url();
+        let parsed = parse_http_url(&base_raw)?;
+        let trimmed = base_raw.trim().trim_end_matches('/');
+
+        if trimmed.ends_with("/key") {
+            return Some(trimmed.to_string());
+        }
+        if !has_non_empty_path(&parsed) {
+            return Some(format!("{trimmed}/api/v1/key"));
+        }
+        Some(format!("{trimmed}/key"))
+    }
+
     /// Derives the OpenAI-compatible chat completions endpoint for polishing.
     pub fn chat_completions_url(&self) -> Option<String> {
         let base_raw = self.effective_base_url();
@@ -373,6 +388,10 @@ mod tests {
             cfg.chat_completions_url().as_deref(),
             Some("https://openrouter.ai/api/v1/chat/completions")
         );
+        assert_eq!(
+            cfg.openrouter_key_url().as_deref(),
+            Some("https://openrouter.ai/api/v1/key")
+        );
 
         let bare = AppConfig {
             provider: ApiProvider::OpenRouter,
@@ -387,6 +406,10 @@ mod tests {
         assert_eq!(
             bare.chat_completions_url().as_deref(),
             Some("https://openrouter.ai/api/v1/chat/completions")
+        );
+        assert_eq!(
+            bare.openrouter_key_url().as_deref(),
+            Some("https://openrouter.ai/api/v1/key")
         );
     }
 

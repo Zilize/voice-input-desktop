@@ -5,7 +5,7 @@ mod storage;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use tauri::menu::{Menu, MenuItem};
@@ -16,6 +16,10 @@ use voice_input_core::asr::{
     AsrProvider, BailianAsrConfig, BailianRealtimeAsr, OpenRouterAsrConfig, OpenRouterSttAsr,
 };
 use voice_input_core::audio::{AudioSource, WavSimulatorSource};
+use voice_input_core::audit::{
+    fetch_openrouter_key_usage, new_session_id, ApiUsageMetrics, AuditQuery, AuditReport,
+    AuditStage, AuditStatus, AuditTrigger, OpenRouterKeyUsage, TokenAuditEntry, TokenAuditLedger,
+};
 use voice_input_core::config::{ApiProvider, AppConfig, AudioSourceConfig, HotkeyPreset};
 use voice_input_core::polisher::{OpenAiCompatiblePolisher, OpenAiPolishConfig, TextPolisher};
 use voice_input_core::state_machine::{
@@ -80,6 +84,14 @@ struct AppRuntime {
     orb_hiding_token: Arc<AtomicBool>,
     default_demo_wav: String,
     recent_records: Arc<StdMutex<Vec<TranscriptRecord>>>,
+    audit_ledger: Arc<TokenAuditLedger>,
+}
+
+fn record_audit_entry(ledger: &TokenAuditLedger, app: &AppHandle, entry: TokenAuditEntry) {
+    if let Err(err) = ledger.record(entry.clone()) {
+        tracing::warn!("写入 Token 审计记录失败: {err}");
+    }
+    let _ = app.emit("app:audit-updated", &entry);
 }
 
 fn resolve_default_demo_wav(app: &AppHandle) -> String {
@@ -167,6 +179,7 @@ fn build_polisher(cfg: &AppConfig) -> Option<Arc<dyn TextPolisher>> {
     let llm_url = cfg.chat_completions_url()?;
     let polish_cfg =
         OpenAiPolishConfig::new(llm_url, cfg.api_key.clone(), cfg.polish_model.clone())
+            .with_provider(cfg.provider)
             .with_openrouter_headers(cfg.provider == ApiProvider::OpenRouter);
     let polisher = OpenAiCompatiblePolisher::new(polish_cfg).ok()?;
     Some(Arc::new(polisher))
@@ -272,6 +285,7 @@ async fn save_config(
 
 #[tauri::command]
 async fn test_api_connection(
+    app: AppHandle,
     state: State<'_, Arc<AppRuntime>>,
     payload: SaveConfigPayload,
 ) -> Result<ConnectionTestResult, String> {
@@ -329,11 +343,47 @@ async fn test_api_connection(
             message: "语音识别接口地址无效".into(),
         });
     };
-    if let Err(e) = asr.test_connection().await {
-        return Ok(ConnectionTestResult {
-            ok: false,
-            message: format!("{} 语音识别连接失败：{e}", candidate.provider.display_name()),
-        });
+    let test_session_id = new_session_id();
+    let asr_started = Instant::now();
+    match asr.test_connection().await {
+        Ok(usage) => {
+            record_audit_entry(
+                &state.audit_ledger,
+                &app,
+                TokenAuditEntry::from_call(
+                    test_session_id.clone(),
+                    asr.provider_kind(),
+                    asr.model_name().to_string(),
+                    AuditStage::Asr,
+                    AuditTrigger::ConnectionTest,
+                    AuditStatus::Success,
+                    asr_started.elapsed().as_millis() as u64,
+                    usage,
+                    None,
+                ),
+            );
+        }
+        Err(e) => {
+            record_audit_entry(
+                &state.audit_ledger,
+                &app,
+                TokenAuditEntry::from_call(
+                    test_session_id,
+                    asr.provider_kind(),
+                    asr.model_name().to_string(),
+                    AuditStage::Asr,
+                    AuditTrigger::ConnectionTest,
+                    AuditStatus::Error,
+                    asr_started.elapsed().as_millis() as u64,
+                    ApiUsageMetrics::default(),
+                    Some(e.to_string()),
+                ),
+            );
+            return Ok(ConnectionTestResult {
+                ok: false,
+                message: format!("{} 语音识别连接失败：{e}", candidate.provider.display_name()),
+            });
+        }
     }
 
     let Some(polisher) = build_polisher(&candidate) else {
@@ -342,11 +392,46 @@ async fn test_api_connection(
             message: "润色接口地址无效".into(),
         });
     };
-    if let Err(e) = polisher.test_connection().await {
-        return Ok(ConnectionTestResult {
-            ok: false,
-            message: format!("语音识别已通，但润色接口校验失败：{e}"),
-        });
+    let polish_started = Instant::now();
+    match polisher.test_connection().await {
+        Ok(usage) => {
+            record_audit_entry(
+                &state.audit_ledger,
+                &app,
+                TokenAuditEntry::from_call(
+                    test_session_id,
+                    polisher.provider_kind(),
+                    polisher.model_name().to_string(),
+                    AuditStage::Polish,
+                    AuditTrigger::ConnectionTest,
+                    AuditStatus::Success,
+                    polish_started.elapsed().as_millis() as u64,
+                    usage,
+                    None,
+                ),
+            );
+        }
+        Err(e) => {
+            record_audit_entry(
+                &state.audit_ledger,
+                &app,
+                TokenAuditEntry::from_call(
+                    test_session_id,
+                    polisher.provider_kind(),
+                    polisher.model_name().to_string(),
+                    AuditStage::Polish,
+                    AuditTrigger::ConnectionTest,
+                    AuditStatus::Error,
+                    polish_started.elapsed().as_millis() as u64,
+                    ApiUsageMetrics::default(),
+                    Some(e.to_string()),
+                ),
+            );
+            return Ok(ConnectionTestResult {
+                ok: false,
+                message: format!("语音识别已通，但润色接口校验失败：{e}"),
+            });
+        }
     }
 
     Ok(ConnectionTestResult {
@@ -408,6 +493,58 @@ async fn get_recent_records(
         .lock()
         .map_err(|_| "读取记录失败".to_string())?;
     Ok(guard.clone())
+}
+
+#[tauri::command]
+async fn get_token_audit_report(
+    state: State<'_, Arc<AppRuntime>>,
+    query: Option<AuditQuery>,
+) -> Result<AuditReport, String> {
+    state.audit_ledger.query(&query.unwrap_or_default())
+}
+
+#[tauri::command]
+async fn export_token_audit(
+    state: State<'_, Arc<AppRuntime>>,
+    query: Option<AuditQuery>,
+    format: String,
+) -> Result<String, String> {
+    let q = query.unwrap_or_default();
+    match format.trim().to_ascii_lowercase().as_str() {
+        "csv" => state.audit_ledger.export_csv(&q),
+        "json" => state.audit_ledger.export_json(&q),
+        other => Err(format!("不支持的导出格式: {other}")),
+    }
+}
+
+#[tauri::command]
+async fn clear_token_audit(
+    app: AppHandle,
+    state: State<'_, Arc<AppRuntime>>,
+) -> Result<(), String> {
+    state.audit_ledger.clear()?;
+    let _ = app.emit("app:audit-updated", serde_json::json!({ "cleared": true }));
+    Ok(())
+}
+
+#[tauri::command]
+async fn get_openrouter_key_usage(
+    state: State<'_, Arc<AppRuntime>>,
+) -> Result<OpenRouterKeyUsage, String> {
+    let (provider, api_key, key_url) = {
+        let cfg = state.config.lock().await;
+        (cfg.provider, cfg.api_key.clone(), cfg.openrouter_key_url())
+    };
+    if provider != ApiProvider::OpenRouter {
+        return Err("当前服务商不是 OpenRouter，无法查询 OpenRouter Key 额度".into());
+    }
+    if api_key.trim().is_empty() {
+        return Err("请先配置 OpenRouter API Key".into());
+    }
+    let Some(url) = key_url else {
+        return Err("OpenRouter Base URL 格式无效".into());
+    };
+    fetch_openrouter_key_usage(&url, &api_key).await
 }
 
 /// Called by the Orb frontend once its CSS fade-out transition finishes so the native window
@@ -493,9 +630,12 @@ pub fn run() {
             let (ui_tx, mut ui_rx) = mpsc::unbounded_channel::<OrbUiEvent>();
             let recent_records = Arc::new(StdMutex::new(Vec::<TranscriptRecord>::new()));
             let records_cb = Arc::clone(&recent_records);
+            let audit_ledger = Arc::new(TokenAuditLedger::open(storage::audit_file_path()));
+            let ledger_cb = Arc::clone(&audit_ledger);
+            let handle_audit = handle.clone();
 
             let handle_state = handle.clone();
-            let coordinator = SessionCoordinator::new(
+            let coordinator = SessionCoordinator::new_with_audit(
                 ui_tx,
                 Arc::new(move |next_state| {
                     let _ = handle_state.emit(
@@ -509,6 +649,9 @@ pub fn run() {
                         list.truncate(20);
                     }
                 }),
+                Arc::new(move |entry| {
+                    record_audit_entry(&ledger_cb, &handle_audit, entry);
+                }),
             );
 
             let orb_hiding_token = Arc::new(AtomicBool::new(false));
@@ -519,6 +662,7 @@ pub fn run() {
                 orb_hiding_token: Arc::clone(&orb_hiding_token),
                 default_demo_wav,
                 recent_records,
+                audit_ledger,
             });
 
             // Configure initial runtime dependencies.
@@ -701,6 +845,10 @@ pub fn run() {
             get_app_status,
             set_service_enabled,
             get_recent_records,
+            get_token_audit_report,
+            export_token_audit,
+            clear_token_audit,
+            get_openrouter_key_usage,
             orb_fade_out_done,
             preview_orb_ui,
         ])

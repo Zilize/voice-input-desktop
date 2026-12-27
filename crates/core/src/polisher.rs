@@ -4,6 +4,9 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::audit::{ApiUsageMetrics, UsagePrecision};
+use crate::config::ApiProvider;
+
 const OPENROUTER_REFERER: &str = "https://github.com/Zilize/voice-input-desktop";
 const OPENROUTER_APP_TITLE: &str = "Voice Input";
 
@@ -26,14 +29,23 @@ pub enum PolishError {
     InvalidResponse(String),
 }
 
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PolishResult {
+    pub text: String,
+    pub usage: ApiUsageMetrics,
+}
+
 #[async_trait]
 pub trait TextPolisher: Send + Sync {
-    async fn polish(&self, raw_text: &str) -> Result<String, PolishError>;
-    async fn test_connection(&self) -> Result<(), PolishError>;
+    fn provider_kind(&self) -> ApiProvider;
+    fn model_name(&self) -> &str;
+    async fn polish(&self, raw_text: &str) -> Result<PolishResult, PolishError>;
+    async fn test_connection(&self) -> Result<ApiUsageMetrics, PolishError>;
 }
 
 #[derive(Debug, Clone)]
 pub struct OpenAiPolishConfig {
+    pub provider: ApiProvider,
     pub endpoint_url: String,
     pub api_key: String,
     pub model: String,
@@ -43,17 +55,34 @@ pub struct OpenAiPolishConfig {
 
 impl OpenAiPolishConfig {
     pub fn new(endpoint_url: String, api_key: String, model: String) -> Self {
+        let inferred_provider = if endpoint_url.to_ascii_lowercase().contains("openrouter.ai") {
+            ApiProvider::OpenRouter
+        } else {
+            ApiProvider::Bailian
+        };
         Self {
+            provider: inferred_provider,
             endpoint_url,
             api_key,
             model,
             timeout: Duration::from_secs(8),
-            send_openrouter_headers: false,
+            send_openrouter_headers: inferred_provider == ApiProvider::OpenRouter,
         }
+    }
+
+    pub fn with_provider(mut self, provider: ApiProvider) -> Self {
+        self.provider = provider;
+        if provider == ApiProvider::OpenRouter {
+            self.send_openrouter_headers = true;
+        }
+        self
     }
 
     pub fn with_openrouter_headers(mut self, enabled: bool) -> Self {
         self.send_openrouter_headers = enabled;
+        if enabled {
+            self.provider = ApiProvider::OpenRouter;
+        }
         self
     }
 }
@@ -74,6 +103,13 @@ struct ChatRequest<'a> {
     temperature: f32,
     max_tokens: u32,
     messages: [ChatMessage<'a>; 2],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    usage: Option<ChatUsageOption>,
+}
+
+#[derive(Serialize)]
+struct ChatUsageOption {
+    include: bool,
 }
 
 #[derive(Serialize)]
@@ -84,7 +120,54 @@ struct ChatMessage<'a> {
 
 #[derive(Deserialize)]
 struct ChatResponse {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
     choices: Vec<ChatChoice>,
+    #[serde(default)]
+    usage: Option<ChatUsage>,
+}
+
+#[derive(Deserialize)]
+struct ChatUsage {
+    #[serde(default)]
+    prompt_tokens: Option<u64>,
+    #[serde(default)]
+    completion_tokens: Option<u64>,
+    #[serde(default)]
+    total_tokens: Option<u64>,
+    #[serde(default)]
+    prompt_tokens_details: Option<ChatPromptTokensDetails>,
+    #[serde(default)]
+    completion_tokens_details: Option<ChatCompletionTokensDetails>,
+    #[serde(default)]
+    cost: Option<f64>,
+    #[serde(default)]
+    cost_details: Option<ChatCostDetails>,
+}
+
+#[derive(Deserialize)]
+struct ChatPromptTokensDetails {
+    #[serde(default)]
+    cached_tokens: Option<u64>,
+    #[serde(default)]
+    cache_write_tokens: Option<u64>,
+    #[serde(default)]
+    audio_tokens: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct ChatCompletionTokensDetails {
+    #[serde(default)]
+    reasoning_tokens: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct ChatCostDetails {
+    #[serde(default)]
+    upstream_inference_cost: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -120,14 +203,79 @@ impl OpenAiCompatiblePolisher {
         }
         req
     }
+
+    fn usage_request_option(&self) -> Option<ChatUsageOption> {
+        if self.cfg.send_openrouter_headers {
+            Some(ChatUsageOption { include: true })
+        } else {
+            None
+        }
+    }
+
+    fn extract_usage(
+        &self,
+        parsed: &ChatResponse,
+        header_req_id: Option<String>,
+    ) -> ApiUsageMetrics {
+        let mut usage = ApiUsageMetrics {
+            request_id: parsed.id.clone().or(header_req_id),
+            response_model: parsed
+                .model
+                .clone()
+                .or_else(|| Some(self.cfg.model.clone())),
+            ..Default::default()
+        };
+
+        if let Some(u) = &parsed.usage {
+            usage.prompt_tokens = u.prompt_tokens.unwrap_or(0);
+            usage.completion_tokens = u.completion_tokens.unwrap_or(0);
+            usage.total_tokens = u
+                .total_tokens
+                .unwrap_or_else(|| usage.prompt_tokens.saturating_add(usage.completion_tokens));
+            if let Some(d) = &u.prompt_tokens_details {
+                usage.cached_tokens = d.cached_tokens.unwrap_or(0);
+                usage.cache_write_tokens = d.cache_write_tokens.unwrap_or(0);
+                usage.audio_tokens = d.audio_tokens.unwrap_or(0);
+            }
+            if let Some(d) = &u.completion_tokens_details {
+                usage.reasoning_tokens = d.reasoning_tokens.unwrap_or(0);
+            }
+            usage.cost_usd = u.cost.filter(|v| v.is_finite() && *v >= 0.0);
+            usage.upstream_cost_usd = u
+                .cost_details
+                .as_ref()
+                .and_then(|d| d.upstream_inference_cost)
+                .filter(|v| v.is_finite() && *v >= 0.0);
+        }
+
+        usage.precision = if usage.cost_usd.is_some()
+            || usage.total_tokens > 0
+            || usage.prompt_tokens > 0
+            || usage.completion_tokens > 0
+        {
+            UsagePrecision::Exact
+        } else {
+            UsagePrecision::Unreported
+        };
+
+        usage
+    }
 }
 
 #[async_trait]
 impl TextPolisher for OpenAiCompatiblePolisher {
-    async fn polish(&self, raw_text: &str) -> Result<String, PolishError> {
+    fn provider_kind(&self) -> ApiProvider {
+        self.cfg.provider
+    }
+
+    fn model_name(&self) -> &str {
+        &self.cfg.model
+    }
+
+    async fn polish(&self, raw_text: &str) -> Result<PolishResult, PolishError> {
         let trimmed = raw_text.trim();
         if trimmed.is_empty() {
-            return Ok(String::new());
+            return Ok(PolishResult::default());
         }
 
         let payload = ChatRequest {
@@ -144,6 +292,7 @@ impl TextPolisher for OpenAiCompatiblePolisher {
                     content: trimmed,
                 },
             ],
+            usage: self.usage_request_option(),
         };
 
         let resp = self
@@ -154,6 +303,12 @@ impl TextPolisher for OpenAiCompatiblePolisher {
             .map_err(|e| PolishError::Http(e.to_string()))?;
 
         let status = resp.status();
+        let header_req_id = resp
+            .headers()
+            .get("x-request-id")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         let body = resp
             .text()
             .await
@@ -168,6 +323,7 @@ impl TextPolisher for OpenAiCompatiblePolisher {
 
         let parsed: ChatResponse = serde_json::from_str(&body)
             .map_err(|e| PolishError::InvalidResponse(e.to_string()))?;
+        let usage = self.extract_usage(&parsed, header_req_id);
         let text = parsed
             .choices
             .into_iter()
@@ -177,10 +333,10 @@ impl TextPolisher for OpenAiCompatiblePolisher {
             .filter(|s| !s.is_empty())
             .ok_or_else(|| PolishError::InvalidResponse("模型返回内容为空".into()))?;
 
-        Ok(text)
+        Ok(PolishResult { text, usage })
     }
 
-    async fn test_connection(&self) -> Result<(), PolishError> {
+    async fn test_connection(&self) -> Result<ApiUsageMetrics, PolishError> {
         let payload = ChatRequest {
             model: &self.cfg.model,
             temperature: 0.0,
@@ -195,6 +351,7 @@ impl TextPolisher for OpenAiCompatiblePolisher {
                     content: "ping",
                 },
             ],
+            usage: self.usage_request_option(),
         };
 
         let resp = self
@@ -205,14 +362,28 @@ impl TextPolisher for OpenAiCompatiblePolisher {
             .map_err(|e| PolishError::Http(e.to_string()))?;
 
         let status = resp.status();
+        let header_req_id = resp
+            .headers()
+            .get("x-request-id")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let body = resp.text().await.unwrap_or_default();
         if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
             return Err(PolishError::ApiStatus {
                 status: status.as_u16(),
                 body,
             });
         }
-        Ok(())
+        let usage = match serde_json::from_str::<ChatResponse>(&body) {
+            Ok(parsed) => self.extract_usage(&parsed, header_req_id),
+            Err(_) => ApiUsageMetrics {
+                request_id: header_req_id,
+                response_model: Some(self.cfg.model.clone()),
+                ..Default::default()
+            },
+        };
+        Ok(usage)
     }
 }
 
@@ -237,7 +408,7 @@ mod tests {
                 .contains("authorization: bearer sk-test-key"));
             assert!(req.contains("qwen-turbo"));
 
-            let body = r#"{"choices":[{"message":{"content":"明天下午四点开会。"}}]}"#;
+            let body = r#"{"id":"chatcmpl-bailian-1","model":"qwen-turbo","choices":[{"message":{"content":"明天下午四点开会。"}}],"usage":{"prompt_tokens":185,"completion_tokens":12,"total_tokens":197,"prompt_tokens_details":{"cached_tokens":64}}}"#;
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 body.len(),
@@ -255,7 +426,13 @@ mod tests {
 
         let out = polisher.polish("嗯那个明天下午三点不对四点开会").await.unwrap();
         server.await.unwrap();
-        assert_eq!(out, "明天下午四点开会。");
+        assert_eq!(out.text, "明天下午四点开会。");
+        assert_eq!(out.usage.precision, UsagePrecision::Exact);
+        assert_eq!(out.usage.prompt_tokens, 185);
+        assert_eq!(out.usage.completion_tokens, 12);
+        assert_eq!(out.usage.total_tokens, 197);
+        assert_eq!(out.usage.cached_tokens, 64);
+        assert_eq!(out.usage.request_id.as_deref(), Some("chatcmpl-bailian-1"));
     }
 
     #[tokio::test]
@@ -270,8 +447,9 @@ mod tests {
             let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
             assert!(req.contains("x-title: voice input"));
             assert!(req.contains("http-referer: https://github.com/zilize/voice-input-desktop"));
+            assert!(req.contains("\"usage\":{\"include\":true}"));
 
-            let body = r#"{"choices":[{"message":{"content":"OK"}}]}"#;
+            let body = r#"{"id":"gen-or-99","model":"openai/gpt-4o-mini-2024-07-18","choices":[{"message":{"content":"OK"}}],"usage":{"prompt_tokens":14,"completion_tokens":2,"total_tokens":16,"completion_tokens_details":{"reasoning_tokens":0},"cost":0.0000042,"cost_details":{"upstream_inference_cost":0.000004}}}"#;
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 body.len(),
@@ -290,8 +468,16 @@ mod tests {
         )
         .unwrap();
 
-        polisher.test_connection().await.unwrap();
+        let usage = polisher.test_connection().await.unwrap();
         server.await.unwrap();
+        assert_eq!(usage.precision, UsagePrecision::Exact);
+        assert_eq!(usage.total_tokens, 16);
+        assert_eq!(
+            usage.response_model.as_deref(),
+            Some("openai/gpt-4o-mini-2024-07-18")
+        );
+        assert!((usage.cost_usd.unwrap() - 0.0000042).abs() < 1e-10);
+        assert!((usage.upstream_cost_usd.unwrap() - 0.000004).abs() < 1e-10);
     }
 
     #[tokio::test]
@@ -302,7 +488,7 @@ mod tests {
             "qwen-turbo".into(),
         ))
         .unwrap();
-        assert_eq!(polisher.polish("   ").await.unwrap(), "");
+        assert_eq!(polisher.polish("   ").await.unwrap().text, "");
     }
 
     #[tokio::test]
