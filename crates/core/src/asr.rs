@@ -1,4 +1,7 @@
 use std::collections::BTreeMap;
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -7,7 +10,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::json;
 use thiserror::Error;
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::Message;
@@ -19,6 +22,16 @@ use crate::config::ApiProvider;
 
 /// Upper bound for buffered PCM audio in batch STT sessions (~10 min @ 16kHz 16-bit mono).
 const MAX_BUFFERED_PCM_BYTES: usize = 20 * 1024 * 1024;
+/// PCM16 bytes per second at 16kHz mono (16000 samples * 2 bytes).
+const PCM16_BYTES_PER_SEC: usize = (TARGET_SAMPLE_RATE as usize) * 2;
+/// Natural pause duration (~0.9s) that triggers segmented OpenRouter STT flush.
+const OPENROUTER_PAUSE_SILENCE_BYTES: usize = (PCM16_BYTES_PER_SEC * 9) / 10;
+/// Minimum voiced speech (~0.4s) required before flushing a pause-delimited segment.
+const OPENROUTER_MIN_SEGMENT_SPEECH_BYTES: usize = (PCM16_BYTES_PER_SEC * 4) / 10;
+/// Maximum single segment duration (12s) so long uninterrupted monologues still stream.
+const OPENROUTER_MAX_SEGMENT_BYTES: usize = PCM16_BYTES_PER_SEC * 12;
+/// Speech RMS threshold aligned with `audio.rs` energy detection.
+const PCM16_SPEECH_RMS_THRESHOLD: f32 = 0.015;
 const OPENROUTER_REFERER: &str = "https://github.com/Zilize/voice-input-desktop";
 const OPENROUTER_APP_TITLE: &str = "Voice Input";
 
@@ -44,9 +57,23 @@ pub struct AsrResult {
     pub usage: ApiUsageMetrics,
 }
 
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AsrSegment {
+    pub text: String,
+    /// Optional per-segment usage metrics (populated by chunked HTTP STT providers like OpenRouter).
+    pub usage: Option<ApiUsageMetrics>,
+}
+
 #[async_trait]
 pub trait AsrSession: Send + Sync {
     async fn send_audio(&mut self, pcm_16k_mono: Vec<u8>) -> Result<(), AsrError>;
+
+    /// Takes a receiver of finalized speech segments emitted mid-session for streaming injection.
+    /// Any segment emitted here is excluded from `finish()`'s trailing text so nothing duplicates.
+    fn take_segment_receiver(&mut self) -> Option<mpsc::UnboundedReceiver<AsrSegment>> {
+        None
+    }
+
     async fn finish(self: Box<Self>) -> Result<AsrResult, AsrError>;
     async fn abort(self: Box<Self>);
 }
@@ -83,6 +110,20 @@ pub fn encode_pcm16_to_wav(pcm_bytes: &[u8], sample_rate: u32, channels: u16) ->
     out.extend_from_slice(&data_len.to_le_bytes());
     out.extend_from_slice(&pcm_bytes[..data_len as usize]);
     out
+}
+
+fn pcm16_rms_level(pcm_bytes: &[u8]) -> f32 {
+    let mut sum_sq = 0.0f64;
+    let mut count = 0usize;
+    for chunk in pcm_bytes.chunks_exact(2) {
+        let sample = i16::from_le_bytes([chunk[0], chunk[1]]) as f64 / 32768.0;
+        sum_sq += sample * sample;
+        count += 1;
+    }
+    if count == 0 {
+        return 0.0;
+    }
+    ((sum_sq / count as f64).sqrt() as f32).clamp(0.0, 1.0)
 }
 
 // ============================================================================
@@ -204,6 +245,8 @@ struct SentencePayload {
     #[serde(default)]
     sentence_id: Option<i64>,
     #[serde(default)]
+    sentence_end: Option<bool>,
+    #[serde(default)]
     text: String,
     #[serde(default)]
     heartbeat: Option<bool>,
@@ -218,6 +261,8 @@ struct BailianAsrSession {
     task_id: String,
     sink: WsSink,
     result_rx: oneshot::Receiver<Result<AsrResult, AsrError>>,
+    segment_rx: Option<mpsc::UnboundedReceiver<AsrSegment>>,
+    streaming_enabled: Arc<AtomicBool>,
     finish_timeout: Duration,
     sent_audio_bytes: u64,
 }
@@ -235,6 +280,12 @@ impl AsrSession for BailianAsrSession {
             .send(Message::Binary(pcm_16k_mono.into()))
             .await
             .map_err(|e| AsrError::Connect(e.to_string()))
+    }
+
+    fn take_segment_receiver(&mut self) -> Option<mpsc::UnboundedReceiver<AsrSegment>> {
+        let rx = self.segment_rx.take()?;
+        self.streaming_enabled.store(true, Ordering::Release);
+        Some(rx)
     }
 
     async fn finish(mut self: Box<Self>) -> Result<AsrResult, AsrError> {
@@ -362,10 +413,14 @@ impl BailianRealtimeAsr {
         started?;
 
         let (result_tx, result_rx) = oneshot::channel();
+        let (segment_tx, segment_rx) = mpsc::unbounded_channel();
+        let streaming_enabled = Arc::new(AtomicBool::new(false));
+        let streaming_enabled_bg = Arc::clone(&streaming_enabled);
         let task_id_bg = task_id.clone();
         let model_bg = self.cfg.model.clone();
         tokio::spawn(async move {
             let mut sentences: BTreeMap<i64, String> = BTreeMap::new();
+            let mut emitted_keys: HashSet<i64> = HashSet::new();
             let mut fallback_idx: i64 = 0;
             let mut usage = ApiUsageMetrics {
                 request_id: Some(task_id_bg),
@@ -396,12 +451,14 @@ impl BailianRealtimeAsr {
                                     }
                                     let trimmed = sentence.text.trim();
                                     if !trimmed.is_empty() {
+                                        let is_final = sentence.sentence_end == Some(true)
+                                            || sentence.end_time.is_some();
                                         // Deduplicate intermediate updates for the same sentence.
                                         let key = sentence
                                             .sentence_id
                                             .or(sentence.begin_time)
                                             .unwrap_or_else(|| {
-                                                if sentence.end_time.is_some() {
+                                                if is_final {
                                                     let k = fallback_idx;
                                                     fallback_idx += 1;
                                                     k
@@ -410,12 +467,27 @@ impl BailianRealtimeAsr {
                                                 }
                                             });
                                         sentences.insert(key, trimmed.to_string());
+
+                                        if is_final
+                                            && streaming_enabled_bg.load(Ordering::Acquire)
+                                            && !emitted_keys.contains(&key)
+                                            && segment_tx
+                                                .send(AsrSegment {
+                                                    text: trimmed.to_string(),
+                                                    usage: None,
+                                                })
+                                                .is_ok()
+                                        {
+                                            emitted_keys.insert(key);
+                                        }
                                     }
                                 }
                             }
                             "task-finished" => {
                                 let merged = sentences
-                                    .into_values()
+                                    .into_iter()
+                                    .filter(|(k, _)| !emitted_keys.contains(k))
+                                    .map(|(_, v)| v)
                                     .collect::<Vec<_>>()
                                     .join("");
                                 let _ = result_tx.send(Ok(AsrResult {
@@ -449,7 +521,12 @@ impl BailianRealtimeAsr {
                 }
             }
 
-            let merged = sentences.into_values().collect::<Vec<_>>().join("");
+            let merged = sentences
+                .into_iter()
+                .filter(|(k, _)| !emitted_keys.contains(k))
+                .map(|(_, v)| v)
+                .collect::<Vec<_>>()
+                .join("");
             let _ = result_tx.send(Ok(AsrResult {
                 text: merged,
                 usage,
@@ -460,6 +537,8 @@ impl BailianRealtimeAsr {
             task_id,
             sink,
             result_rx,
+            segment_rx: Some(segment_rx),
+            streaming_enabled,
             finish_timeout: self.cfg.finish_timeout,
             sent_audio_bytes: 0,
         })
@@ -737,6 +816,14 @@ impl OpenRouterSttAsr {
 struct OpenRouterSttSession {
     provider: OpenRouterSttAsr,
     pcm_buffer: Vec<u8>,
+    segment_rx: Option<mpsc::UnboundedReceiver<AsrSegment>>,
+    segment_tx: Option<mpsc::UnboundedSender<AsrSegment>>,
+    chunk_tx: Option<mpsc::UnboundedSender<Vec<u8>>>,
+    worker_task: Option<tokio::task::JoinHandle<()>>,
+    has_speech: bool,
+    speech_bytes: usize,
+    trailing_silence_bytes: usize,
+    streaming_active: bool,
 }
 
 #[async_trait]
@@ -750,19 +837,102 @@ impl AsrSession for OpenRouterSttSession {
             return Ok(());
         }
         let take = pcm_16k_mono.len().min(remaining);
-        self.pcm_buffer.extend_from_slice(&pcm_16k_mono[..take]);
+        let slice = &pcm_16k_mono[..take];
+        self.pcm_buffer.extend_from_slice(slice);
+
+        if self.streaming_active {
+            let rms = pcm16_rms_level(slice);
+            if rms >= PCM16_SPEECH_RMS_THRESHOLD {
+                self.has_speech = true;
+                self.speech_bytes = self.speech_bytes.saturating_add(slice.len());
+                self.trailing_silence_bytes = 0;
+            } else if self.has_speech {
+                self.trailing_silence_bytes =
+                    self.trailing_silence_bytes.saturating_add(slice.len());
+            } else if self.pcm_buffer.len() > PCM16_BYTES_PER_SEC {
+                // Keep at most 0.5s of leading silence before speech starts to save upload bandwidth.
+                let keep = PCM16_BYTES_PER_SEC / 2;
+                let drain_len = self.pcm_buffer.len().saturating_sub(keep);
+                self.pcm_buffer.drain(..drain_len);
+            }
+
+            let pause_flush = self.has_speech
+                && self.speech_bytes >= OPENROUTER_MIN_SEGMENT_SPEECH_BYTES
+                && self.trailing_silence_bytes >= OPENROUTER_PAUSE_SILENCE_BYTES;
+            let max_len_flush = self.has_speech
+                && self.speech_bytes >= OPENROUTER_MIN_SEGMENT_SPEECH_BYTES
+                && self.pcm_buffer.len() >= OPENROUTER_MAX_SEGMENT_BYTES;
+
+            if pause_flush || max_len_flush {
+                let chunk = std::mem::take(&mut self.pcm_buffer);
+                self.has_speech = false;
+                self.speech_bytes = 0;
+                self.trailing_silence_bytes = 0;
+                if let Some(tx) = &self.chunk_tx {
+                    let _ = tx.send(chunk);
+                }
+            }
+        }
         Ok(())
     }
 
-    async fn finish(self: Box<Self>) -> Result<AsrResult, AsrError> {
+    fn take_segment_receiver(&mut self) -> Option<mpsc::UnboundedReceiver<AsrSegment>> {
+        let rx = self.segment_rx.take()?;
+        let Some(seg_tx) = self.segment_tx.take() else {
+            return Some(rx);
+        };
+        let (chunk_tx, mut chunk_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let provider = self.provider.clone();
+        let worker = tokio::spawn(async move {
+            while let Some(chunk) = chunk_rx.recv().await {
+                if chunk.is_empty() {
+                    continue;
+                }
+                match provider.transcribe_pcm(&chunk).await {
+                    Ok(res) if !res.text.trim().is_empty() => {
+                        if seg_tx
+                            .send(AsrSegment {
+                                text: res.text,
+                                usage: Some(res.usage),
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        tracing::warn!("OpenRouter 分段转写失败（跳过该段继续录音）: {err}");
+                    }
+                }
+            }
+        });
+        self.chunk_tx = Some(chunk_tx);
+        self.worker_task = Some(worker);
+        self.streaming_active = true;
+        Some(rx)
+    }
+
+    async fn finish(mut self: Box<Self>) -> Result<AsrResult, AsrError> {
+        // Close segment submission channel and wait for in-flight segments to finish in order.
+        self.chunk_tx.take();
+        if let Some(worker) = self.worker_task.take() {
+            let _ = worker.await;
+        }
+        if self.streaming_active && (!self.has_speech || self.speech_bytes < PCM16_BYTES_PER_SEC / 5) {
+            return Ok(AsrResult::default());
+        }
         if self.pcm_buffer.is_empty() {
             return Ok(AsrResult::default());
         }
         self.provider.transcribe_pcm(&self.pcm_buffer).await
     }
 
-    async fn abort(self: Box<Self>) {
-        // Drop local PCM buffer without performing any network request.
+    async fn abort(mut self: Box<Self>) {
+        self.chunk_tx.take();
+        if let Some(worker) = self.worker_task.take() {
+            worker.abort();
+        }
     }
 }
 
@@ -777,9 +947,18 @@ impl AsrProvider for OpenRouterSttAsr {
     }
 
     async fn open_session(&self) -> Result<Box<dyn AsrSession>, AsrError> {
+        let (segment_tx, segment_rx) = mpsc::unbounded_channel();
         Ok(Box::new(OpenRouterSttSession {
             provider: self.clone(),
             pcm_buffer: Vec::with_capacity(64 * 1024),
+            segment_rx: Some(segment_rx),
+            segment_tx: Some(segment_tx),
+            chunk_tx: None,
+            worker_task: None,
+            has_speech: false,
+            speech_bytes: 0,
+            trailing_silence_bytes: 0,
+            streaming_active: false,
         }))
     }
 
@@ -1125,5 +1304,141 @@ mod tests {
             err,
             AsrError::TaskFailed { ref code, ref message } if code == "401" && message == "Invalid API key"
         ));
+    }
+
+    #[tokio::test]
+    async fn full_duplex_streaming_emits_finalized_segments_without_duplicating_tail() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let (mut tx, mut rx) = ws.split();
+
+            let first = rx.next().await.unwrap().unwrap();
+            let v: serde_json::Value = serde_json::from_str(first.to_text().unwrap()).unwrap();
+            let tid = v["header"]["task_id"].as_str().unwrap().to_string();
+
+            tx.send(Message::Text(
+                json!({ "header": { "event": "task-started", "task_id": tid } })
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+
+            // Emit finalized sentence 1 while still listening
+            tx.send(Message::Text(
+                json!({
+                    "header": { "event": "result-generated", "task_id": tid },
+                    "payload": { "output": { "sentence": { "sentence_id": 1, "begin_time": 0, "end_time": 1200, "sentence_end": true, "text": "第一句话。" } } }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+
+            // Emit partial sentence 2 (not finalized yet)
+            tx.send(Message::Text(
+                json!({
+                    "header": { "event": "result-generated", "task_id": tid },
+                    "payload": { "output": { "sentence": { "sentence_id": 2, "begin_time": 1300, "text": "第二句尾稿" } } }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+
+            // Wait for finish-task
+            while let Some(Ok(msg)) = rx.next().await {
+                if let Message::Text(t) = msg {
+                    if t.contains("finish-task") {
+                        break;
+                    }
+                }
+            }
+
+            tx.send(Message::Text(
+                json!({ "header": { "event": "task-finished", "task_id": tid } })
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+        });
+
+        let provider = BailianRealtimeAsr::new(BailianAsrConfig::new(
+            format!("ws://{}/api-ws/v1/inference", addr),
+            "sk-stream".into(),
+            "qwen-audio-3.1-asr-flash-message".into(),
+        ));
+        let mut session = provider.open_session().await.unwrap();
+        let mut seg_rx = session.take_segment_receiver().unwrap();
+
+        let first_seg = tokio::time::timeout(Duration::from_secs(2), seg_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first_seg.text, "第一句话。");
+
+        let tail = session.finish().await.unwrap();
+        server.await.unwrap();
+        // Only un-emitted tail is returned by finish(); sentence 1 is NOT duplicated.
+        assert_eq!(tail.text, "第二句尾稿");
+    }
+
+    #[tokio::test]
+    async fn openrouter_stt_streams_segments_on_speech_pauses() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            for reply in ["第一段内容", "第二段尾句"] {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let _ = read_full_http_request(&mut sock).await;
+                let body = format!(
+                    r#"{{"id":"gen-seg","model":"openai/gpt-4o-mini-transcribe","text":"{reply}"}}"#
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let provider = OpenRouterSttAsr::new(OpenRouterAsrConfig::new(
+            format!("http://{}/api/v1/audio/transcriptions", addr),
+            "sk-or-seg".into(),
+            "openai/gpt-4o-mini-transcribe".into(),
+        ))
+        .unwrap();
+
+        let mut session = provider.open_session().await.unwrap();
+        let mut seg_rx = session.take_segment_receiver().unwrap();
+
+        // Loud 0.5s speech chunk (amplitude ~10000 -> RMS ~0.30) + 1.0s silence triggers segment 1.
+        let loud_chunk: Vec<u8> = std::iter::repeat_n(10_000i16.to_le_bytes(), 8000)
+            .flatten()
+            .collect();
+        let silent_chunk = vec![0u8; PCM16_BYTES_PER_SEC];
+        session.send_audio(loud_chunk.clone()).await.unwrap();
+        session.send_audio(silent_chunk).await.unwrap();
+
+        let seg1 = tokio::time::timeout(Duration::from_secs(2), seg_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(seg1.text, "第一段内容");
+
+        // Second utterance without pause -> flushed on finish()
+        session.send_audio(loud_chunk).await.unwrap();
+        let tail = session.finish().await.unwrap();
+        server.await.unwrap();
+        assert_eq!(tail.text, "第二段尾句");
     }
 }

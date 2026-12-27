@@ -1,4 +1,5 @@
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicUsize;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -62,8 +63,11 @@ struct ActiveSession {
     target_hwnd: WindowHandle,
     stop_audio_tx: watch::Sender<bool>,
     audio_task: tokio::task::JoinHandle<()>,
+    segment_task: Option<tokio::task::JoinHandle<()>>,
     asr_session: Option<Box<dyn AsrSession>>,
-    aborted: bool,
+    aborted: Arc<AtomicBool>,
+    force_clipboard: Arc<AtomicBool>,
+    streamed_segments: Arc<AtomicUsize>,
 }
 
 pub struct SessionCoordinator {
@@ -185,9 +189,12 @@ impl SessionCoordinator {
         info!("语音输入已通过 Esc 取消");
         self.listening_flag.store(false, Ordering::Release);
         if let Some(mut sess) = self.active.lock().await.take() {
-            sess.aborted = true;
+            sess.aborted.store(true, Ordering::Release);
             let _ = sess.stop_audio_tx.send(true);
             sess.audio_task.abort();
+            if let Some(seg_task) = sess.segment_task.take() {
+                seg_task.abort();
+            }
             if let Some(asr) = sess.asr_session.take() {
                 asr.abort().await;
             }
@@ -239,7 +246,7 @@ impl SessionCoordinator {
         let asr_provider_kind = deps_snapshot.asr_provider.provider_kind();
         let asr_model = deps_snapshot.asr_provider.model_name().to_string();
         let open_started = Instant::now();
-        let asr_session = match deps_snapshot.asr_provider.open_session().await {
+        let mut asr_session = match deps_snapshot.asr_provider.open_session().await {
             Ok(s) => s,
             Err(err) => {
                 warn!("打开流式 ASR 失败: {err}");
@@ -262,6 +269,128 @@ impl SessionCoordinator {
                 return;
             }
         };
+
+        let aborted_flag = Arc::new(AtomicBool::new(false));
+        let force_clipboard_flag = Arc::new(AtomicBool::new(false));
+        let streamed_segments = Arc::new(AtomicUsize::new(0));
+
+        // Spawn ordered FIFO streaming pipeline: as soon as ASR finalizes a phrase/sentence,
+        // polish and inject it immediately without waiting for Enter.
+        let segment_task = asr_session.take_segment_receiver().map(|mut seg_rx| {
+            let polisher = Arc::clone(&deps_snapshot.polisher);
+            let injector = Arc::clone(&deps_snapshot.injector);
+            let ui_tx = self.ui_tx.clone();
+            let on_record = Arc::clone(&self.on_record);
+            let on_audit = Arc::clone(&self.on_audit);
+            let aborted = Arc::clone(&aborted_flag);
+            let force_clip = Arc::clone(&force_clipboard_flag);
+            let streamed = Arc::clone(&streamed_segments);
+            let sid = session_id.clone();
+            let asr_kind = asr_provider_kind;
+            let asr_model_name = asr_model.clone();
+
+            tokio::spawn(async move {
+                while let Some(seg) = seg_rx.recv().await {
+                    if aborted.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let raw_text = seg.text.trim().to_string();
+                    if raw_text.is_empty() {
+                        continue;
+                    }
+
+                    if let Some(usage) = seg.usage {
+                        (on_audit)(TokenAuditEntry::from_call(
+                            sid.clone(),
+                            asr_kind,
+                            asr_model_name.clone(),
+                            AuditStage::Asr,
+                            AuditTrigger::VoiceInput,
+                            AuditStatus::Success,
+                            0,
+                            usage,
+                            None,
+                        ));
+                    }
+
+                    let polish_started = Instant::now();
+                    let polished_text = match polisher.polish(&raw_text).await {
+                        Ok(PolishResult { text, usage }) => {
+                            (on_audit)(TokenAuditEntry::from_call(
+                                sid.clone(),
+                                polisher.provider_kind(),
+                                polisher.model_name().to_string(),
+                                AuditStage::Polish,
+                                AuditTrigger::VoiceInput,
+                                AuditStatus::Success,
+                                polish_started.elapsed().as_millis() as u64,
+                                usage,
+                                None,
+                            ));
+                            let trimmed = text.trim();
+                            if trimmed.is_empty() {
+                                raw_text.clone()
+                            } else {
+                                trimmed.to_string()
+                            }
+                        }
+                        Err(err) => {
+                            warn!("分段润色降级为 ASR 原文: {err}");
+                            (on_audit)(TokenAuditEntry::from_call(
+                                sid.clone(),
+                                polisher.provider_kind(),
+                                polisher.model_name().to_string(),
+                                AuditStage::Polish,
+                                AuditTrigger::VoiceInput,
+                                AuditStatus::Error,
+                                polish_started.elapsed().as_millis() as u64,
+                                ApiUsageMetrics::default(),
+                                Some(err.to_string()),
+                            ));
+                            raw_text.clone()
+                        }
+                    };
+
+                    if aborted.load(Ordering::Acquire) {
+                        break;
+                    }
+
+                    let outcome = if force_clip.load(Ordering::Acquire) {
+                        match injector.copy_to_clipboard(&polished_text).await {
+                            Ok(()) => InjectOutcome::CopiedFallback {
+                                reason: "已切换窗口，文本已复制到剪贴板".into(),
+                            },
+                            Err(e) => {
+                                warn!("分段剪贴板兜底失败: {e}");
+                                continue;
+                            }
+                        }
+                    } else {
+                        match injector.inject(target_hwnd, &polished_text).await {
+                            Ok(out) => out,
+                            Err(e) => {
+                                warn!("分段上屏异常，尝试兜底复制到剪贴板: {e}");
+                                let _ = injector.copy_to_clipboard(&polished_text).await;
+                                InjectOutcome::CopiedFallback {
+                                    reason: "已复制到剪贴板，可按 Ctrl+V 粘贴".into(),
+                                }
+                            }
+                        }
+                    };
+
+                    streamed.fetch_add(1, Ordering::AcqRel);
+                    (on_record)(TranscriptRecord {
+                        raw_text,
+                        polished_text,
+                        outcome: outcome.clone(),
+                    });
+
+                    if let InjectOutcome::CopiedFallback { reason } = outcome {
+                        let _ = ui_tx.send(OrbUiEvent::Fallback { message: reason });
+                    }
+                }
+            })
+        });
 
         let (frame_tx, mut frame_rx) = mpsc::channel::<AudioFrame>(64);
         let (stop_tx, stop_rx) = watch::channel(false);
@@ -330,8 +459,11 @@ impl SessionCoordinator {
             target_hwnd,
             stop_audio_tx: stop_tx,
             audio_task: pump_task,
+            segment_task,
             asr_session: Some(asr_session),
-            aborted: false,
+            aborted: aborted_flag,
+            force_clipboard: force_clipboard_flag,
+            streamed_segments,
         });
     }
 
@@ -339,8 +471,11 @@ impl SessionCoordinator {
         let Some(mut sess) = self.active.lock().await.take() else {
             return;
         };
-        if sess.aborted {
+        if sess.aborted.load(Ordering::Acquire) {
             return;
+        }
+        if force_clipboard_fallback {
+            sess.force_clipboard.store(true, Ordering::Release);
         }
 
         self.set_state(SessionState::Finalizing).await;
@@ -354,17 +489,27 @@ impl SessionCoordinator {
         let raw_text = match sess.asr_session.take() {
             Some(asr) => match asr.finish().await {
                 Ok(AsrResult { text, usage }) => {
-                    (self.on_audit)(TokenAuditEntry::from_call(
-                        sess.session_id.clone(),
-                        sess.asr_provider_kind,
-                        sess.asr_model.clone(),
-                        AuditStage::Asr,
-                        AuditTrigger::VoiceInput,
-                        AuditStatus::Success,
-                        asr_started.elapsed().as_millis() as u64,
-                        usage,
-                        None,
-                    ));
+                    // Record session-level ASR audit when non-empty usage or non-empty text exists
+                    // (or when no prior segment audits were emitted).
+                    let had_streamed = sess.streamed_segments.load(Ordering::Acquire) > 0;
+                    let has_usage = usage.total_tokens > 0
+                        || usage.prompt_tokens > 0
+                        || usage.completion_tokens > 0
+                        || usage.audio_seconds.is_some()
+                        || usage.cost_usd.is_some();
+                    if !had_streamed || has_usage || !text.trim().is_empty() {
+                        (self.on_audit)(TokenAuditEntry::from_call(
+                            sess.session_id.clone(),
+                            sess.asr_provider_kind,
+                            sess.asr_model.clone(),
+                            AuditStage::Asr,
+                            AuditTrigger::VoiceInput,
+                            AuditStatus::Success,
+                            asr_started.elapsed().as_millis() as u64,
+                            usage,
+                            None,
+                        ));
+                    }
                     text.trim().to_string()
                 }
                 Err(err) => {
@@ -390,9 +535,18 @@ impl SessionCoordinator {
             None => String::new(),
         };
 
+        // Drain any already-emitted streaming segments before injecting the trailing text so order is exact.
+        if let Some(seg_task) = sess.segment_task.take() {
+            let _ = tokio::time::timeout(Duration::from_secs(12), seg_task).await;
+        }
+
         if raw_text.is_empty() {
-            let _ = self.ui_tx.send(OrbUiEvent::Hide);
-            self.set_state(SessionState::Idle).await;
+            if sess.streamed_segments.load(Ordering::Acquire) > 0 {
+                self.emit_feedback_and_reset(OrbUiEvent::Done).await;
+            } else {
+                let _ = self.ui_tx.send(OrbUiEvent::Hide);
+                self.set_state(SessionState::Idle).await;
+            }
             return;
         }
 
@@ -1056,6 +1210,155 @@ mod tests {
         }
         assert!(events.contains(&OrbUiEvent::Hide));
         assert!(!events.contains(&OrbUiEvent::Done));
+    }
+
+    struct StreamingFakeAsrProvider {
+        segments: Vec<String>,
+        tail: String,
+    }
+
+    struct StreamingFakeAsrSession {
+        rx: Option<mpsc::UnboundedReceiver<crate::asr::AsrSegment>>,
+        tail: String,
+    }
+
+    #[async_trait]
+    impl AsrSession for StreamingFakeAsrSession {
+        async fn send_audio(&mut self, _pcm_16k_mono: Vec<u8>) -> Result<(), AsrError> {
+            Ok(())
+        }
+
+        fn take_segment_receiver(&mut self) -> Option<mpsc::UnboundedReceiver<crate::asr::AsrSegment>> {
+            self.rx.take()
+        }
+
+        async fn finish(self: Box<Self>) -> Result<AsrResult, AsrError> {
+            Ok(AsrResult {
+                text: self.tail,
+                usage: ApiUsageMetrics::default(),
+            })
+        }
+
+        async fn abort(self: Box<Self>) {}
+    }
+
+    #[async_trait]
+    impl AsrProvider for StreamingFakeAsrProvider {
+        fn provider_kind(&self) -> crate::config::ApiProvider {
+            crate::config::ApiProvider::Bailian
+        }
+
+        fn model_name(&self) -> &str {
+            "qwen-audio-3.1-asr-flash-message"
+        }
+
+        async fn open_session(&self) -> Result<Box<dyn AsrSession>, AsrError> {
+            let (tx, rx) = mpsc::unbounded_channel();
+            for seg in &self.segments {
+                let _ = tx.send(crate::asr::AsrSegment {
+                    text: seg.clone(),
+                    usage: None,
+                });
+            }
+            Ok(Box::new(StreamingFakeAsrSession {
+                rx: Some(rx),
+                tail: self.tail.clone(),
+            }))
+        }
+
+        async fn test_connection(&self) -> Result<ApiUsageMetrics, AsrError> {
+            Ok(ApiUsageMetrics::default())
+        }
+    }
+
+    struct PrefixPolisher;
+
+    #[async_trait]
+    impl TextPolisher for PrefixPolisher {
+        fn provider_kind(&self) -> crate::config::ApiProvider {
+            crate::config::ApiProvider::Bailian
+        }
+
+        fn model_name(&self) -> &str {
+            "qwen3.8-flash"
+        }
+
+        async fn polish(&self, raw_text: &str) -> Result<PolishResult, PolishError> {
+            Ok(PolishResult {
+                text: format!("{raw_text}。"),
+                usage: ApiUsageMetrics::default(),
+            })
+        }
+
+        async fn test_connection(&self) -> Result<ApiUsageMetrics, PolishError> {
+            Ok(ApiUsageMetrics::default())
+        }
+    }
+
+    #[tokio::test]
+    async fn segmented_streaming_injects_each_phrase_before_enter_and_flushes_tail() {
+        let (ui_tx, mut ui_rx) = mpsc::unbounded_channel();
+        let coord = SessionCoordinator::new(ui_tx, Arc::new(|_| {}), Arc::new(|_| {}));
+        let injected = Arc::new(Mutex::new(Vec::new()));
+
+        coord
+            .configure(
+                Some(RuntimeDeps {
+                    audio_source: Arc::new(FakeAudio {
+                        frames: vec![speech_frame(0.5); 5],
+                    }),
+                    asr_provider: Arc::new(StreamingFakeAsrProvider {
+                        segments: vec!["第一句先上屏".into(), "第二句紧接着上屏".into()],
+                        tail: "最后尾句".into(),
+                    }),
+                    polisher: Arc::new(PrefixPolisher),
+                    injector: Arc::new(RecordingInjector {
+                        injected: Arc::clone(&injected),
+                        copied: Arc::new(Mutex::new(Vec::new())),
+                        outcome: InjectOutcome::Injected,
+                    }),
+                    silence_timeout: Duration::from_secs(20),
+                }),
+                true,
+            )
+            .await;
+
+        coord.on_activate_hotkey(WindowHandle(77)).await;
+        assert_eq!(coord.current_state().await, SessionState::Listening);
+
+        // Wait briefly while still in Listening (WITHOUT pressing Enter!) — segments 1 & 2 must already be injected!
+        for _ in 0..40 {
+            if injected.lock().await.len() >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert_eq!(
+            *injected.lock().await,
+            vec![
+                (WindowHandle(77), "第一句先上屏。".to_string()),
+                (WindowHandle(77), "第二句紧接着上屏。".to_string()),
+            ]
+        );
+        assert_eq!(coord.current_state().await, SessionState::Listening);
+
+        // Finishing flushes only the trailing phrase in exact order.
+        coord.on_confirm_enter().await;
+        assert_eq!(coord.current_state().await, SessionState::Idle);
+        assert_eq!(
+            *injected.lock().await,
+            vec![
+                (WindowHandle(77), "第一句先上屏。".to_string()),
+                (WindowHandle(77), "第二句紧接着上屏。".to_string()),
+                (WindowHandle(77), "最后尾句。".to_string()),
+            ]
+        );
+
+        let mut events = Vec::new();
+        while let Ok(e) = ui_rx.try_recv() {
+            events.push(e);
+        }
+        assert!(events.contains(&OrbUiEvent::Done));
     }
 
     #[tokio::test]

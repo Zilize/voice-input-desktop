@@ -68,11 +68,11 @@ const ASR_PRESETS: Record<ApiProvider, string[]> = {
 };
 
 const POLISH_PRESETS: Record<ApiProvider, string[]> = {
-  bailian: ["qwen-turbo", "qwen-flash", "qwen-plus"],
+  bailian: ["qwen3.8-flash", "qwen3.7-flash", "qwen3.6-flash", "qwen3.7-plus"],
   open_router: [
     "openai/gpt-4o-mini",
     "google/gemini-2.5-flash-lite",
-    "qwen/qwen-turbo",
+    "qwen/qwen3.8-flash",
   ],
 };
 
@@ -91,7 +91,7 @@ export function SettingsPage() {
   const [micDevice, setMicDevice] = useState<string>("");
   const [simWavPath, setSimWavPath] = useState<string>("samples/demo_speech_16k_mono.wav");
   const [asrModel, setAsrModel] = useState("qwen-audio-3.1-asr-flash-message");
-  const [polishModel, setPolishModel] = useState("qwen-turbo");
+  const [polishModel, setPolishModel] = useState("qwen3.8-flash");
   const [silenceTimeout, setSilenceTimeout] = useState(20);
   const [customWsUrl, setCustomWsUrl] = useState("");
   const [alwaysOnTop, setAlwaysOnTop] = useState(false);
@@ -411,18 +411,18 @@ export function SettingsPage() {
                       <kbd className="rounded bg-white/15 px-1.5 py-0.5 font-mono text-[10.5px] text-white">
                         {currentHotkeyLabel}
                       </kbd>{" "}
-                      松开开始说话
+                      松开开始说话，每说完一句停顿即自动分段润色上屏
                     </div>
                     <div>
-                      2. 按{" "}
+                      2. 全部说完按{" "}
                       <kbd className="rounded bg-white/15 px-1.5 py-0.5 font-mono text-[10.5px] text-white">
                         Enter
                       </kbd>{" "}
-                      润色并自动上屏，按{" "}
+                      或再按快捷键结束收尾，按{" "}
                       <kbd className="rounded bg-white/15 px-1.5 py-0.5 font-mono text-[10.5px] text-white">
                         Esc
                       </kbd>{" "}
-                      取消
+                      取消尾句
                     </div>
                     <div>
                       3. 启用后关闭窗口将静默驻留托盘；切窗或注入失败时自动转存剪贴板
@@ -679,7 +679,7 @@ export function SettingsPage() {
                   label="快捷键说明"
                   align="left"
                   widthClass="w-60"
-                  content="短按松开唤出语音输入；说话结束后按 Enter 或再按一次快捷键润色上屏，按 Esc 取消。"
+                  content="短按松开进入语音输入，说话自然停顿即分段自动润色上屏；全部说完按 Enter、再按热键或静音超时结束，按 Esc 取消尾句。"
                 />
               </div>
               <select

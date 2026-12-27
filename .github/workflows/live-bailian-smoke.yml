@@ -27,7 +27,7 @@ on:
       polish_model:
         description: "书面语润色模型（Qwen）"
         required: false
-        default: "qwen-turbo"
+        default: "qwen3.8-flash"
         type: string
 
 jobs:

@@ -33,7 +33,7 @@ export function defaultModelsFor(provider: ApiProvider): {
 } {
   return provider === "open_router"
     ? { asr: "openai/gpt-4o-mini-transcribe", polish: "openai/gpt-4o-mini" }
-    : { asr: "qwen-audio-3.1-asr-flash-message", polish: "qwen-turbo" };
+    : { asr: "qwen-audio-3.1-asr-flash-message", polish: "qwen3.8-flash" };
 }
 
 export interface VoiceInputTestBridge {
@@ -89,7 +89,7 @@ let browserMockConfig: PublicConfigView = {
   has_api_key: false,
   custom_ws_url: null,
   asr_model: "qwen-audio-3.1-asr-flash-message",
-  polish_model: "qwen-turbo",
+  polish_model: "qwen3.8-flash",
   hotkey: "alt_space",
   audio_source: {
     mode: "simulator",

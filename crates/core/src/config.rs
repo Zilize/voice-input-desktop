@@ -7,7 +7,7 @@ pub const BAILIAN_SINGAPORE_BASE_URL: &str =
 pub const DEFAULT_OPENROUTER_BASE_URL: &str = "https://openrouter.ai/api/v1";
 
 pub const DEFAULT_BAILIAN_ASR_MODEL: &str = "qwen-audio-3.1-asr-flash-message";
-pub const DEFAULT_BAILIAN_POLISH_MODEL: &str = "qwen-turbo";
+pub const DEFAULT_BAILIAN_POLISH_MODEL: &str = "qwen3.8-flash";
 
 pub const DEFAULT_OPENROUTER_ASR_MODEL: &str = "openai/gpt-4o-mini-transcribe";
 pub const DEFAULT_OPENROUTER_POLISH_MODEL: &str = "openai/gpt-4o-mini";

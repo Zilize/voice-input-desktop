@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use base64::Engine;
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
-use voice_input_core::config::AppConfig;
+use voice_input_core::config::{ApiProvider, AppConfig, DEFAULT_BAILIAN_POLISH_MODEL};
 
 #[derive(Debug, Serialize, Deserialize)]
 struct PersistedConfig {
@@ -51,6 +51,17 @@ pub fn load_config_from_path(path: &Path) -> AppConfig {
     }
     if persisted.config.base_url.trim().is_empty() {
         persisted.config.base_url = persisted.config.provider.default_base_url().to_string();
+    }
+    // Smoothly migrate retired legacy polish model IDs (e.g. Bailian retired qwen-turbo on 2026-10-10).
+    let polish_lower = persisted.config.polish_model.trim().to_ascii_lowercase();
+    match persisted.config.provider {
+        ApiProvider::Bailian if polish_lower == "qwen-turbo" || polish_lower == "qwen-turbo-latest" => {
+            persisted.config.polish_model = DEFAULT_BAILIAN_POLISH_MODEL.to_string();
+        }
+        ApiProvider::OpenRouter if polish_lower == "qwen/qwen-turbo" => {
+            persisted.config.polish_model = "qwen/qwen3.8-flash".to_string();
+        }
+        _ => {}
     }
     persisted.config
 }

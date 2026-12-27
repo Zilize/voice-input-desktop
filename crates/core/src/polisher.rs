@@ -105,6 +105,8 @@ struct ChatRequest<'a> {
     messages: [ChatMessage<'a>; 2],
     #[serde(skip_serializing_if = "Option::is_none")]
     usage: Option<ChatUsageOption>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    enable_thinking: Option<bool>,
 }
 
 #[derive(Serialize)]
@@ -212,6 +214,20 @@ impl OpenAiCompatiblePolisher {
         }
     }
 
+    fn enable_thinking_option(&self) -> Option<bool> {
+        if self.cfg.provider == ApiProvider::Bailian
+            && self
+                .cfg
+                .model
+                .to_ascii_lowercase()
+                .starts_with("qwen3")
+        {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
     fn extract_usage(
         &self,
         parsed: &ChatResponse,
@@ -293,6 +309,7 @@ impl TextPolisher for OpenAiCompatiblePolisher {
                 },
             ],
             usage: self.usage_request_option(),
+            enable_thinking: self.enable_thinking_option(),
         };
 
         let resp = self
@@ -340,7 +357,7 @@ impl TextPolisher for OpenAiCompatiblePolisher {
         let payload = ChatRequest {
             model: &self.cfg.model,
             temperature: 0.0,
-            max_tokens: 8,
+            max_tokens: 16,
             messages: [
                 ChatMessage {
                     role: "system",
@@ -352,6 +369,7 @@ impl TextPolisher for OpenAiCompatiblePolisher {
                 },
             ],
             usage: self.usage_request_option(),
+            enable_thinking: self.enable_thinking_option(),
         };
 
         let resp = self
@@ -406,9 +424,10 @@ mod tests {
             assert!(req
                 .to_ascii_lowercase()
                 .contains("authorization: bearer sk-test-key"));
-            assert!(req.contains("qwen-turbo"));
+            assert!(req.contains("qwen3.8-flash"));
+            assert!(req.contains("\"enable_thinking\":false"));
 
-            let body = r#"{"id":"chatcmpl-bailian-1","model":"qwen-turbo","choices":[{"message":{"content":"明天下午四点开会。"}}],"usage":{"prompt_tokens":185,"completion_tokens":12,"total_tokens":197,"prompt_tokens_details":{"cached_tokens":64}}}"#;
+            let body = r#"{"id":"chatcmpl-bailian-1","model":"qwen3.8-flash","choices":[{"message":{"content":"明天下午四点开会。"}}],"usage":{"prompt_tokens":185,"completion_tokens":12,"total_tokens":197,"prompt_tokens_details":{"cached_tokens":64}}}"#;
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 body.len(),
@@ -420,7 +439,7 @@ mod tests {
         let polisher = OpenAiCompatiblePolisher::new(OpenAiPolishConfig::new(
             format!("http://{}/compatible-mode/v1/chat/completions", addr),
             "sk-test-key".into(),
-            "qwen-turbo".into(),
+            "qwen3.8-flash".into(),
         ))
         .unwrap();
 
