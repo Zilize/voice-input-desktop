@@ -1,0 +1,16 @@
+# Dependencies & frontend build
+node_modules/
+dist/
+
+# Rust / Cargo / Tauri build outputs
+target/
+src-tauri/target/
+
+# Playwright artifacts
+playwright-report/
+test-results/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+*.log

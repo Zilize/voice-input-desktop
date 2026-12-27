@@ -1,0 +1,60 @@
+name: Live Bailian Smoke Test
+
+on:
+  workflow_dispatch:
+    inputs:
+      region:
+        description: "阿里云百炼服务地域"
+        required: true
+        default: "beijing"
+        type: choice
+        options:
+          - beijing
+          - singapore
+      asr_model:
+        description: "流式语音识别模型（ASR）"
+        required: false
+        default: "qwen-audio-3.1-asr-flash-message"
+        type: string
+      polish_model:
+        description: "书面语润色模型（Qwen）"
+        required: false
+        default: "qwen-turbo"
+        type: string
+
+jobs:
+  live-bailian-smoke:
+    name: Bailian Real ASR + Qwen Polish (windows-latest)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Verify GitHub Secrets are configured
+        shell: pwsh
+        env:
+          BAILIAN_API_KEY: ${{ secrets.BAILIAN_API_KEY }}
+          BAILIAN_WORKSPACE_ID: ${{ secrets.BAILIAN_WORKSPACE_ID }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:BAILIAN_API_KEY) -or [string]::IsNullOrWhiteSpace($env:BAILIAN_WORKSPACE_ID)) {
+            Write-Host "::error::未配置 GitHub Repository Secrets。请在仓库 Settings -> Secrets and variables -> Actions 中添加 BAILIAN_API_KEY 与 BAILIAN_WORKSPACE_ID 后再手动触发本工作流。"
+            exit 1
+          }
+          Write-Host "Bailian Secrets detected (values masked)."
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run live Bailian WebSocket ASR + Qwen Polish smoke test
+        shell: pwsh
+        env:
+          BAILIAN_API_KEY: ${{ secrets.BAILIAN_API_KEY }}
+          BAILIAN_WORKSPACE_ID: ${{ secrets.BAILIAN_WORKSPACE_ID }}
+          BAILIAN_REGION: ${{ inputs.region }}
+          BAILIAN_ASR_MODEL: ${{ inputs.asr_model }}
+          BAILIAN_POLISH_MODEL: ${{ inputs.polish_model }}
+        run: |
+          cargo test -p voice-input-core --test live_bailian_smoke -- --ignored --nocapture

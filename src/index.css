@@ -1,0 +1,39 @@
+@import "tailwindcss";
+
+:root {
+  font-family: "Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI", system-ui, -apple-system, sans-serif;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+html,
+body,
+#root {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+}
+
+/* Transparent canvas mode dedicated to the floating bottom-right Orb window */
+html.orb-mode,
+html.orb-mode body,
+html.orb-mode #root {
+  background: transparent !important;
+  overflow: hidden !important;
+  user-select: none;
+  pointer-events: none;
+}
+
+@keyframes orb-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.orb-spinner {
+  animation: orb-spin 1.1s linear infinite;
+}
