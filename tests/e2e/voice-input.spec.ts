@@ -21,6 +21,13 @@ test("SettingsPage renders frameless custom window, hover tooltips, Bailian Base
   await expect(page.getByRole("button", { name: "关闭窗口" })).toBeVisible();
   await expect(page.getByText("Workspace ID")).toHaveCount(0);
 
+  const pinButton = page.getByRole("button", { name: "窗口置顶" });
+  await expect(pinButton).toHaveAttribute("aria-pressed", "false");
+  await pinButton.click();
+  await expect(pinButton).toHaveAttribute("aria-pressed", "true");
+  await pinButton.click();
+  await expect(pinButton).toHaveAttribute("aria-pressed", "false");
+
   const statusToggle = page.getByRole("button", { name: "未配置" });
   await expect(statusToggle).toBeDisabled();
   await expect(page.getByRole("button", { name: "测试连接" })).toBeDisabled();

@@ -32,6 +32,7 @@ export interface PublicConfigView {
   silence_timeout_secs: number;
   service_enabled: boolean;
   is_configured: boolean;
+  settings_always_on_top: boolean;
   default_demo_wav: string;
 }
 
@@ -46,6 +47,7 @@ export interface SaveConfigPayload {
   audio_source: AudioSourceConfig;
   silence_timeout_secs: number;
   service_enabled: boolean;
+  settings_always_on_top?: boolean;
 }
 
 export interface ConnectionTestResult {

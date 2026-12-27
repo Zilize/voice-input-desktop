@@ -10,6 +10,7 @@ import {
   HelpCircle,
   Mic,
   Minus,
+  Pin,
   Play,
   SlidersHorizontal,
   Sparkles,
@@ -32,6 +33,7 @@ import {
   previewOrbUi,
   saveConfig,
   setServiceEnabled,
+  setSettingsAlwaysOnTop,
   startSettingsWindowDrag,
   testApiConnection,
 } from "../lib/tauri";
@@ -92,6 +94,7 @@ export function SettingsPage() {
   const [polishModel, setPolishModel] = useState("qwen-turbo");
   const [silenceTimeout, setSilenceTimeout] = useState(20);
   const [customWsUrl, setCustomWsUrl] = useState("");
+  const [alwaysOnTop, setAlwaysOnTop] = useState(false);
 
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [testing, setTesting] = useState(false);
@@ -141,6 +144,7 @@ export function SettingsPage() {
     setPolishModel(cfg.polish_model);
     setSilenceTimeout(cfg.silence_timeout_secs);
     setCustomWsUrl(cfg.custom_ws_url ?? "");
+    setAlwaysOnTop(Boolean(cfg.settings_always_on_top));
 
     if (cfg.audio_source.mode === "simulator") {
       setAudioMode("simulator");
@@ -198,6 +202,7 @@ export function SettingsPage() {
       audio_source,
       silence_timeout_secs: silenceTimeout,
       service_enabled: enableAfterSave,
+      settings_always_on_top: alwaysOnTop,
     };
   }
 
@@ -254,6 +259,19 @@ export function SettingsPage() {
     }
   }
 
+  async function handleToggleAlwaysOnTop() {
+    const next = !alwaysOnTop;
+    setAlwaysOnTop(next);
+    try {
+      const updated = await setSettingsAlwaysOnTop(next);
+      setConfig(updated);
+      setAlwaysOnTop(updated.settings_always_on_top);
+    } catch (err) {
+      setAlwaysOnTop(!next);
+      setFeedback({ ok: false, text: String(err) });
+    }
+  }
+
   function handleTitlebarMouseDown(e: React.MouseEvent<HTMLElement>) {
     if (e.button !== 0) return;
     const target = e.target as HTMLElement;
@@ -269,14 +287,14 @@ export function SettingsPage() {
     <div
       className={
         native
-          ? "h-screen w-screen p-3 bg-transparent select-none"
+          ? "h-screen w-screen px-7 pt-6 pb-8 bg-transparent select-none"
           : "h-screen w-screen flex items-center justify-center p-4 bg-[radial-gradient(circle_at_top,_#f1f5f9_0%,_#e2e8f0_100%)] select-none"
       }
     >
       {/* Custom Frameless Window Surface */}
       <div
         data-testid="settings-window"
-        className={`flex flex-col overflow-hidden rounded-[20px] border border-slate-200/90 bg-gradient-to-b from-white via-white to-slate-50/95 text-slate-900 shadow-[0_22px_48px_-14px_rgba(15,23,42,0.24),0_4px_14px_-2px_rgba(15,23,42,0.08)] ring-1 ring-white/80 ${
+        className={`flex flex-col overflow-hidden rounded-[20px] border border-slate-900/[0.09] bg-gradient-to-b from-white via-white to-slate-50/95 text-slate-900 shadow-[0_6px_16px_-4px_rgba(15,23,42,0.18),0_2px_6px_-2px_rgba(15,23,42,0.08)] ${
           native
             ? "h-full w-full"
             : "w-full max-w-[496px] h-[596px] max-h-full"
@@ -356,6 +374,25 @@ export function SettingsPage() {
                 <Play className="h-3.5 w-3.5" />
               </a>
             )}
+
+            <button
+              type="button"
+              aria-label="窗口置顶"
+              aria-pressed={alwaysOnTop}
+              title={alwaysOnTop ? "取消总是置顶" : "窗口总是置顶"}
+              onClick={() => void handleToggleAlwaysOnTop()}
+              className={`inline-flex h-7 w-7 items-center justify-center rounded-lg transition ${
+                alwaysOnTop
+                  ? "bg-sky-50 text-sky-600 ring-1 ring-sky-200/80 hover:bg-sky-100/80"
+                  : "text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+              }`}
+            >
+              <Pin
+                className={`h-3.5 w-3.5 transition-transform ${
+                  alwaysOnTop ? "rotate-0 fill-sky-500/20" : "rotate-45"
+                }`}
+              />
+            </button>
 
             {/* Usage Guide Hover Popover */}
             <InfoTooltip

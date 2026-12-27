@@ -111,6 +111,8 @@ pub struct AppConfig {
     pub silence_timeout_secs: u64,
     #[serde(default)]
     pub service_enabled: bool,
+    #[serde(default)]
+    pub settings_always_on_top: bool,
 }
 
 fn default_base_url() -> String {
@@ -142,6 +144,7 @@ impl Default for AppConfig {
             audio_source: AudioSourceConfig::default(),
             silence_timeout_secs: default_silence_timeout_secs(),
             service_enabled: false,
+            settings_always_on_top: false,
         }
     }
 }

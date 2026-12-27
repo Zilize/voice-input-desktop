@@ -46,6 +46,7 @@ pub struct PublicConfigView {
     pub silence_timeout_secs: u64,
     pub service_enabled: bool,
     pub is_configured: bool,
+    pub settings_always_on_top: bool,
     pub default_demo_wav: String,
 }
 
@@ -62,6 +63,8 @@ pub struct SaveConfigPayload {
     pub audio_source: AudioSourceConfig,
     pub silence_timeout_secs: u64,
     pub service_enabled: bool,
+    #[serde(default)]
+    pub settings_always_on_top: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -130,6 +133,7 @@ fn to_public_view(cfg: &AppConfig, default_demo_wav: &str) -> PublicConfigView {
         silence_timeout_secs: cfg.silence_timeout_secs,
         service_enabled: cfg.service_enabled,
         is_configured: cfg.is_configured(),
+        settings_always_on_top: cfg.settings_always_on_top,
         default_demo_wav: default_demo_wav.to_string(),
     }
 }
@@ -277,6 +281,12 @@ async fn save_config(
     cfg.silence_timeout_secs = payload.silence_timeout_secs.clamp(5, 120);
     // Do not allow enabling service until required credentials are configured.
     cfg.service_enabled = payload.service_enabled && cfg.is_configured();
+    if let Some(always_on_top) = payload.settings_always_on_top {
+        cfg.settings_always_on_top = always_on_top;
+        if let Some(win) = app.get_webview_window("settings") {
+            let _ = win.set_always_on_top(always_on_top);
+        }
+    }
 
     storage::save_config(&cfg)?;
     apply_config_to_runtime(&state, &app, &cfg).await;
@@ -321,6 +331,7 @@ async fn test_api_connection(
         audio_source: payload.audio_source,
         silence_timeout_secs: payload.silence_timeout_secs,
         service_enabled: false,
+        settings_always_on_top: false,
     };
 
     if candidate.api_key.trim().is_empty() {
@@ -485,6 +496,22 @@ async fn set_service_enabled(
 }
 
 #[tauri::command]
+async fn set_settings_always_on_top(
+    app: AppHandle,
+    state: State<'_, Arc<AppRuntime>>,
+    enabled: bool,
+) -> Result<PublicConfigView, String> {
+    let mut cfg = state.config.lock().await;
+    cfg.settings_always_on_top = enabled;
+    if let Some(win) = app.get_webview_window("settings") {
+        win.set_always_on_top(enabled)
+            .map_err(|e| format!("设置窗口置顶失败：{e}"))?;
+    }
+    storage::save_config(&cfg)?;
+    Ok(to_public_view(&cfg, &state.default_demo_wav))
+}
+
+#[tauri::command]
 async fn get_recent_records(
     state: State<'_, Arc<AppRuntime>>,
 ) -> Result<Vec<TranscriptRecord>, String> {
@@ -625,6 +652,9 @@ pub fn run() {
             if let Some(orb) = app.get_webview_window("orb") {
                 configure_orb_window(&orb);
                 hide_orb_window(&orb);
+            }
+            if let Some(settings_win) = app.get_webview_window("settings") {
+                let _ = settings_win.set_always_on_top(initial_cfg.settings_always_on_top);
             }
 
             let (ui_tx, mut ui_rx) = mpsc::unbounded_channel::<OrbUiEvent>();
@@ -844,6 +874,7 @@ pub fn run() {
             list_audio_devices,
             get_app_status,
             set_service_enabled,
+            set_settings_always_on_top,
             get_recent_records,
             get_token_audit_report,
             export_token_audit,

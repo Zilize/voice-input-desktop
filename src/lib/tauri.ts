@@ -98,6 +98,7 @@ let browserMockConfig: PublicConfigView = {
   silence_timeout_secs: 20,
   service_enabled: false,
   is_configured: false,
+  settings_always_on_top: false,
   default_demo_wav: "samples/demo_speech_16k_mono.wav",
 };
 
@@ -476,6 +477,9 @@ export async function saveConfig(
       silence_timeout_secs: payload.silence_timeout_secs,
       is_configured: isConfigured,
       service_enabled: isConfigured && payload.service_enabled,
+      settings_always_on_top:
+        payload.settings_always_on_top ??
+        browserMockConfig.settings_always_on_top,
     };
     return { ...browserMockConfig };
   }
@@ -659,6 +663,19 @@ export async function setServiceEnabled(
     return { ...browserMockConfig };
   }
   return invoke<PublicConfigView>("set_service_enabled", { enabled });
+}
+
+export async function setSettingsAlwaysOnTop(
+  enabled: boolean,
+): Promise<PublicConfigView> {
+  if (!hasNativeTauri()) {
+    browserMockConfig = {
+      ...browserMockConfig,
+      settings_always_on_top: enabled,
+    };
+    return { ...browserMockConfig };
+  }
+  return invoke<PublicConfigView>("set_settings_always_on_top", { enabled });
 }
 
 export async function previewOrbUi(): Promise<void> {
