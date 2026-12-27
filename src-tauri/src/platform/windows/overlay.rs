@@ -4,15 +4,16 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW,
     GWL_EXSTYLE, HWND_TOPMOST, SPI_GETWORKAREA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
     SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
 };
 
 const ORB_LOGICAL_SIZE: i32 = 160;
 const ORB_LOGICAL_MARGIN: i32 = 20;
 
+/// Extended window styles managed via `SetWindowLongPtrW(GWL_EXSTYLE)`.
+/// Topmost Z-order (`HWND_TOPMOST`) is managed separately via `SetWindowPos` and Tauri's `alwaysOnTop`.
 pub(crate) fn orb_exstyle_flags() -> isize {
-    (WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_TRANSPARENT).0
-        as isize
+    (WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_TRANSPARENT).0 as isize
 }
 
 pub(crate) fn compute_orb_rect(work_area: RECT, dpi: u32) -> (i32, i32, i32, i32) {
@@ -24,13 +25,13 @@ pub(crate) fn compute_orb_rect(work_area: RECT, dpi: u32) -> (i32, i32, i32, i32
     (x, y, phys_size, phys_size)
 }
 
-pub(crate) fn apply_orb_exstyle(hwnd: HWND) {
+pub(crate) fn apply_orb_exstyle(hwnd: HWND) -> windows::core::Result<()> {
     unsafe {
         let cur = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
         let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, cur | orb_exstyle_flags());
-        // Per Win32 SetWindowLongPtrW docs, WS_EX_TOPMOST is ignored by GWL_EXSTYLE alone
-        // and cached extended style changes require SetWindowPos(..., HWND_TOPMOST, SWP_FRAMECHANGED).
-        let _ = SetWindowPos(
+        // Per Win32 SetWindowLongPtrW docs, cached extended style changes and topmost Z-order
+        // are applied via SetWindowPos(..., HWND_TOPMOST, SWP_FRAMECHANGED).
+        SetWindowPos(
             hwnd,
             HWND_TOPMOST,
             0,
@@ -38,11 +39,11 @@ pub(crate) fn apply_orb_exstyle(hwnd: HWND) {
             0,
             0,
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-        );
+        )
     }
 }
 
-pub(crate) fn position_and_show_orb_hwnd(hwnd: HWND) {
+pub(crate) fn position_and_show_orb_hwnd(hwnd: HWND) -> windows::core::Result<()> {
     unsafe {
         let mut work_area = RECT::default();
         let ok = SystemParametersInfoW(
@@ -56,7 +57,7 @@ pub(crate) fn position_and_show_orb_hwnd(hwnd: HWND) {
         let (x, y, w, h) = compute_orb_rect(work_area, dpi);
 
         if ok.is_ok() {
-            let _ = SetWindowPos(
+            SetWindowPos(
                 hwnd,
                 HWND_TOPMOST,
                 x,
@@ -64,9 +65,10 @@ pub(crate) fn position_and_show_orb_hwnd(hwnd: HWND) {
                 w,
                 h,
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
-            );
+            )?;
         }
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        Ok(())
     }
 }
 
@@ -80,7 +82,7 @@ pub fn configure_orb_window(window: &tauri::WebviewWindow) {
     let Some(hwnd) = window_hwnd(window) else {
         return;
     };
-    apply_orb_exstyle(hwnd);
+    let _ = apply_orb_exstyle(hwnd);
 }
 
 /// Anchors the Orb window at the bottom-right work area above the Windows taskbar and displays it
@@ -90,7 +92,7 @@ pub fn show_orb_no_activate(window: &tauri::WebviewWindow) {
         let _ = window.show();
         return;
     };
-    position_and_show_orb_hwnd(hwnd);
+    let _ = position_and_show_orb_hwnd(hwnd);
 }
 
 pub fn hide_orb_window(window: &tauri::WebviewWindow) {
@@ -150,16 +152,17 @@ mod tests {
             )
             .expect("创建原生测试 Win32 窗口应成功");
 
-            apply_orb_exstyle(hwnd);
+            apply_orb_exstyle(hwnd).expect("SetWindowPos(HWND_TOPMOST, SWP_FRAMECHANGED) 应成功");
             let applied = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
             let expected = orb_exstyle_flags();
             assert_eq!(
                 applied & expected,
                 expected,
-                "浮窗必须包含 NOACTIVATE | TOPMOST | TOOLWINDOW | LAYERED | TRANSPARENT"
+                "浮窗必须包含 NOACTIVATE | TOOLWINDOW | LAYERED | TRANSPARENT"
             );
 
-            position_and_show_orb_hwnd(hwnd);
+            position_and_show_orb_hwnd(hwnd)
+                .expect("SetWindowPos 定位并无焦点展示悬浮窗应成功");
 
             // Must never steal foreground focus
             let fg = GetForegroundWindow();
